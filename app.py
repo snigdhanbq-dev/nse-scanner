@@ -24,9 +24,10 @@ with st.expander("⚙️ Customize Filter Settings", expanded=False):
         min_52w_turnover_cr = st.number_input("Min Turnover for 52W High (₹ Cr)", min_value=0.0, max_value=500.0, value=10.0, step=5.0)
 
 SLASH = chr(47)
-NSE_HOME = "https:" + SLASH * 2 + "https://nseindia.com"
-NIFTY_BASE = "https:" + SLASH * 2 + "https://niftyindices.com" + SLASH + "IndexConstituent" + SLASH
-NSE_ARCH = "https:" + SLASH * 2 + "https://nseindia.com" + SLASH
+NSE_HOME = "https:" + SLASH * 2 + "www." + "nse" + "india.com"
+NIFTY_BASE = "https:" + SLASH * 2 + "www." + "nifty" + "indices.com" + SLASH + "IndexConstituent" + SLASH
+NSE_ARCH = "https:" + SLASH * 2 + "nsearchives." + "nse" + "india.com" + SLASH
+
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
