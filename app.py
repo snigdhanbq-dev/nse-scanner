@@ -1,8 +1,11 @@
 import io
 from datetime import datetime, timedelta
+from pathlib import Path
 import pandas as pd
 import requests
 import streamlit as st
+
+from scripts.sector_source import load_sector_metadata, normalize_symbols
 
 st.set_page_config(
     page_title="NSE Pro Momentum & Breadth",
@@ -28,12 +31,39 @@ NSE_HOME = "https:" + SLASH * 2 + "www." + "nse" + "india.com"
 NIFTY_BASE = "https:" + SLASH * 2 + "www." + "nifty" + "indices.com" + SLASH + "IndexConstituent" + SLASH
 NSE_ARCH = "https:" + SLASH * 2 + "nsearchives." + "nse" + "india.com" + SLASH
 
-
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
     "Accept": "application/json,text/csv,text/html,*/*",
     "Referer": NSE_HOME + SLASH,
 }
+
+
+def _sector_cache_key() -> str:
+    parts = []
+    for p in (
+        Path("data/screener_stocks.csv"),
+        Path("data/symbol_metadata.parquet"),
+    ):
+        if p.exists():
+            st_ = p.stat()
+            parts.append(f"{p}:{st_.st_size}:{st_.st_mtime_ns}")
+    archive_dir = Path("data/screener_archive")
+    if archive_dir.exists():
+        archives = sorted(archive_dir.glob("screener_*.csv"))
+        if archives:
+            latest = archives[-1]
+            st_ = latest.stat()
+            parts.append(f"{latest}:{st_.st_size}:{st_.st_mtime_ns}")
+    return "|".join(parts) if parts else "empty"
+
+
+@st.cache_data(show_spinner=False)
+def get_screener_sector_map(cache_key: str) -> tuple[dict[str, str], str]:
+    df, src = load_sector_metadata(archive_on_change=False)
+    if df.empty:
+        return {}, src
+    return dict(zip(df["symbol"], df["sector"])), src
+
 
 @st.cache_data(ttl=86400)
 def load_sector_mapping():
@@ -46,13 +76,14 @@ def load_sector_mapping():
                 df_idx = pd.read_csv(io.StringIO(r.text))
                 df_idx.columns = [c.strip() for c in df_idx.columns]
                 for _, row in df_idx.iterrows():
-                    sym = str(row.get("Symbol", "")).strip()
+                    sym = str(row.get("Symbol", "")).strip().upper()
                     ind = str(row.get("Industry", "")).strip()
                     if sym and ind and sym not in sector_dict:
                         sector_dict[sym] = ind
         except Exception:
             continue
     return sector_dict
+
 
 @st.cache_data(ttl=604800, show_spinner=False)
 def fetch_missing_sectors(missing_symbols):
@@ -80,6 +111,7 @@ def fetch_missing_sectors(missing_symbols):
             continue
     return extra_map
 
+
 @st.cache_data(ttl=21600, show_spinner=False)
 def fetch_nse_bhavcopy_history(calendar_days=105):
     all_dfs = []
@@ -98,7 +130,7 @@ def fetch_nse_bhavcopy_history(calendar_days=105):
             if resp.status_code == 200 and "SYMBOL" in resp.text[:150]:
                 temp_df = pd.read_csv(io.StringIO(resp.text))
                 temp_df.columns = [c.strip() for c in temp_df.columns]
-                temp_df["SYMBOL"] = temp_df["SYMBOL"].astype(str).str.strip()
+                temp_df["SYMBOL"] = temp_df["SYMBOL"].astype(str).str.strip().str.upper()
                 temp_df["SERIES"] = temp_df["SERIES"].astype(str).str.strip()
 
                 temp_df = temp_df[temp_df["SERIES"] == "EQ"].copy()
@@ -117,6 +149,7 @@ def fetch_nse_bhavcopy_history(calendar_days=105):
     combined = pd.concat(all_dfs, ignore_index=True)
     combined = combined.sort_values(["SYMBOL", "DATE"]).reset_index(drop=True)
     return combined
+
 
 @st.cache_data(ttl=21600, show_spinner=False)
 def fetch_nse_52w_high():
@@ -138,7 +171,7 @@ def fetch_nse_52w_high():
                 df_52 = pd.read_csv(io.StringIO("\n".join(lines[start_idx:])))
                 df_52.columns = [c.strip().strip('"') for c in df_52.columns]
                 if "SYMBOL" in df_52.columns and "Adjusted_52_Week_High" in df_52.columns:
-                    df_52["SYMBOL"] = df_52["SYMBOL"].astype(str).str.strip()
+                    df_52["SYMBOL"] = df_52["SYMBOL"].astype(str).str.strip().str.upper()
                     df_52["SERIES"] = df_52["SERIES"].astype(str).str.strip()
                     df_52 = df_52[df_52["SERIES"] == "EQ"].copy()
                     df_52["52W_HIGH"] = pd.to_numeric(df_52["Adjusted_52_Week_High"], errors="coerce")
@@ -147,17 +180,23 @@ def fetch_nse_52w_high():
             continue
     return pd.DataFrame(), ""
 
+
 if st.button("🔄 Refresh Data Now"):
     st.cache_data.clear()
 
 with st.spinner("Fetching 3 months of NSE Bhavcopy, 52W Highs & Sectors..."):
     raw_df = fetch_nse_bhavcopy_history(calendar_days=105)
+    screener_map, sector_source = get_screener_sector_map(_sector_cache_key())
     sector_map = dict(load_sector_mapping())
+    # Primary source of truth: screener CSV / archive / parquet fallback
+    sector_map.update(screener_map)
     df_52w, date_52w = fetch_nse_52w_high()
 
 if raw_df.empty:
     st.error("Could not fetch NSE archive files right now. NSE may be updating EOD files. Tap Refresh in a few minutes.")
     st.stop()
+
+st.caption(f"Sector source: `{sector_source}` ({len(screener_map)} screener symbols)")
 
 unique_dates = sorted(raw_df["DATE"].unique())
 latest_date = unique_dates[-1]
@@ -203,6 +242,7 @@ raw_df["Avg_Val_Cr"] = (
     .transform(lambda x: x.rolling(window=lookback_days).mean())
 )
 
+norm_symbols = normalize_symbols(raw_df["SYMBOL"])
 qualifying_syms = raw_df[
     (raw_df["Gain_%"] >= min_gain_pct) & (raw_df["Avg_Val_Cr"] > min_turnover_cr)
 ]["SYMBOL"].unique().tolist()
@@ -211,8 +251,9 @@ if missing_syms:
     with st.spinner("Resolving sectors for mid/small-cap stocks..."):
         sector_map.update(fetch_missing_sectors(tuple(sorted(missing_syms))))
 
-raw_df["Sector"] = raw_df["SYMBOL"].map(sector_map).fillna("Other / Mid-Smallcap")
+raw_df["Sector"] = norm_symbols.map(sector_map).fillna("Other / Mid-Smallcap")
 raw_df["Date"] = raw_df["DATE"].dt.strftime("%d-%b-%Y")
+
 
 def render_momentum_table(trading_days_count, key_prefix):
     target_dates = unique_dates[-trading_days_count:]
@@ -254,6 +295,7 @@ def render_momentum_table(trading_days_count, key_prefix):
         hide_index=True
     )
 
+
 tab_1w, tab_1m, tab_3m, tab_52w, tab_breadth = st.tabs([
     "⚡ 1 Week (15%+)",
     "📅 1 Month (15%+)",
@@ -288,7 +330,7 @@ with tab_52w:
         if missing_52:
             sector_map.update(fetch_missing_sectors(tuple(sorted(missing_52))))
 
-        near_raw["Sector"] = near_raw["SYMBOL"].map(sector_map).fillna("Other / Mid-Smallcap")
+        near_raw["Sector"] = normalize_symbols(near_raw["SYMBOL"]).map(sector_map).fillna("Other / Mid-Smallcap")
         near_hits = near_raw.sort_values(["Dist_52W_%", "TURNOVER_CR"], ascending=[True, False])
 
         st.caption(f"Stocks within **{near_52w_pct}%** of 52W High (as of {date_52w}) with turnover ≥ ₹{min_52w_turnover_cr} Cr: **{len(near_hits)}** stocks.")
