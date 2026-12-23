@@ -228,3 +228,130 @@ def render_momentum_table(trading_days_count, key_prefix):
         st.info("No stocks matched the filter criteria in this timeframe.")
         return
 
+    sectors = ["All Sectors"] + sorted(hits["Sector"].unique().tolist())
+    sel_sec = st.selectbox("Filter by Sector", sectors, key=f"sec_{key_prefix}")
+    if sel_sec != "All Sectors":
+        hits = hits[hits["Sector"] == sel_sec]
+
+    sec_counts = hits.groupby("Sector")["SYMBOL"].nunique().sort_values(ascending=False)
+    st.markdown("**Top Sectors:** " + " | ".join([f"`{s} ({c})`" for s, c in sec_counts.head(6).items()]))
+
+    display_df = hits.sort_values(["DATE", "Gain_%"], ascending=[False, False])[
+        ["Date", "SYMBOL", "Sector", "Gain_%", "Avg_Val_Cr", "CLOSE_PRICE"]
+    ].rename(columns={
+        "SYMBOL": "Stock",
+        "Gain_%": f"{lookback_days}D Gain %",
+        "Avg_Val_Cr": "5D Avg Val (Cr)",
+        "CLOSE_PRICE": "Close (₹)"
+    })
+    st.dataframe(
+        display_df.style.format({
+            f"{lookback_days}D Gain %": "{:.2f}%",
+            "5D Avg Val (Cr)": "₹{:.1f}",
+            "Close (₹)": "₹{:.2f}"
+        }),
+        use_container_width=True,
+        hide_index=True
+    )
+
+tab_1w, tab_1m, tab_3m, tab_52w, tab_breadth = st.tabs([
+    "⚡ 1 Week (15%+)",
+    "📅 1 Month (15%+)",
+    "🗓️ 3 Months (15%+)",
+    "🏔️ Near 52W High",
+    "📊 1M Breadth"
+])
+
+with tab_1w:
+    render_momentum_table(5, "1w")
+
+with tab_1m:
+    render_momentum_table(22, "1m")
+
+with tab_3m:
+    render_momentum_table(63, "3m")
+
+with tab_52w:
+    if df_52w.empty:
+        st.warning("Could not fetch NSE 52-Week High file right now. Try refreshing.")
+    if not df_52w.empty:
+        merged_52 = pd.merge(latest_day_df, df_52w, on="SYMBOL", how="inner")
+        merged_52["Dist_52W_%"] = ((merged_52["52W_HIGH"] - merged_52["CLOSE_PRICE"]) / merged_52["52W_HIGH"]) * 100.0
+
+        near_raw = merged_52[
+            (merged_52["Dist_52W_%"] <= near_52w_pct) &
+            (merged_52["Dist_52W_%"] >= -1.0) &
+            (merged_52["TURNOVER_CR"] >= min_52w_turnover_cr)
+        ].copy()
+
+        missing_52 = [s for s in near_raw["SYMBOL"].unique() if s not in sector_map]
+        if missing_52:
+            sector_map.update(fetch_missing_sectors(tuple(sorted(missing_52))))
+
+        near_raw["Sector"] = near_raw["SYMBOL"].map(sector_map).fillna("Other / Mid-Smallcap")
+        near_hits = near_raw.sort_values(["Dist_52W_%", "TURNOVER_CR"], ascending=[True, False])
+
+        st.caption(f"Stocks within **{near_52w_pct}%** of 52W High (as of {date_52w}) with turnover ≥ ₹{min_52w_turnover_cr} Cr: **{len(near_hits)}** stocks.")
+
+        sec_52_list = ["All Sectors"] + sorted(near_hits["Sector"].unique().tolist())
+        sel_sec_52 = st.selectbox("Filter 52W High by Sector", sec_52_list, key="sec_52w")
+        if sel_sec_52 != "All Sectors":
+            near_hits = near_hits[near_hits["Sector"] == sel_sec_52]
+
+        disp_52 = near_hits[
+            ["SYMBOL", "Sector", "CLOSE_PRICE", "52W_HIGH", "Dist_52W_%", "TURNOVER_CR"]
+        ].rename(columns={
+            "SYMBOL": "Stock",
+            "CLOSE_PRICE": "Close (₹)",
+            "52W_HIGH": "52W High (₹)",
+            "Dist_52W_%": "% From High",
+            "TURNOVER_CR": "Turnover (Cr)"
+        })
+        st.dataframe(
+            disp_52.style.format({
+                "Close (₹)": "₹{:.2f}",
+                "52W High (₹)": "₹{:.2f}",
+                "% From High": "{:.2f}%",
+                "Turnover (Cr)": "₹{:.1f}"
+            }),
+            use_container_width=True,
+            hide_index=True
+        )
+
+with tab_breadth:
+    st.subheader("📊 Past 1-Month Daily Market Breadth (+/- 4%)")
+    breadth_dates = unique_dates[-22:]
+    b_df = raw_df[raw_df["DATE"].isin(breadth_dates)].copy()
+    b_df["Daily_Chg_%"] = ((b_df["CLOSE_PRICE"] - b_df["PREV_CLOSE"]) / b_df["PREV_CLOSE"]) * 100.0
+
+    daily_stats = []
+    for d in sorted(breadth_dates, reverse=True):
+        day_slice = b_df[b_df["DATE"] == d]
+        up_cnt = int((day_slice["Daily_Chg_%"] >= 4.0).sum())
+        dn_cnt = int((day_slice["Daily_Chg_%"] <= -4.0).sum())
+        rat = round(up_cnt / dn_cnt, 2) if dn_cnt > 0 else float(up_cnt)
+        signal = "🔴 Bearish (<0.4)" if rat < 0.4 else ("🟢 Bullish (>3.0)" if rat > 3.0 else "🟡 Neutral")
+        daily_stats.append({
+            "Date": d.strftime("%d-%b-%Y"),
+            "Up ≥ 4%": up_cnt,
+            "Down ≤ -4%": dn_cnt,
+            "Ratio": rat,
+            "Signal": signal
+        })
+
+    breadth_hist_df = pd.DataFrame(daily_stats)
+
+    def color_ratio(val):
+        if val < 0.4:
+            return "background-color: #4a1212; color: #ff4b4b; font-weight: bold;"
+        elif val > 3.0:
+            return "background-color: #0f3d24; color: #00c853; font-weight: bold;"
+        return "color: #ffa726; font-weight: bold;"
+
+    st.dataframe(
+        breadth_hist_df.style
+        .format({"Ratio": "{:.2f}"})
+        .map(color_ratio, subset=["Ratio"]),
+        use_container_width=True,
+        hide_index=True
+    )
