@@ -4,6 +4,7 @@ from pathlib import Path
 import pandas as pd
 import requests
 import streamlit as st
+import streamlit.components.v1 as components
 
 from scripts.sector_source import load_sector_metadata, normalize_symbols
 
@@ -113,7 +114,7 @@ def fetch_missing_sectors(missing_symbols):
 
 
 @st.cache_data(ttl=21600, show_spinner=False)
-def fetch_nse_bhavcopy_history(calendar_days=105):
+def fetch_nse_bhavcopy_history(calendar_days=90):
     all_dfs = []
     today = datetime.now()
 
@@ -181,14 +182,66 @@ def fetch_nse_52w_high():
     return pd.DataFrame(), ""
 
 
+def render_copy_nse_symbols_button(symbols: list[str], label: str = "📋 Copy NSE:SYMBOL List"):
+    if not symbols:
+        st.caption("No unique symbols to copy.")
+        return
+
+    unique_syms = sorted(set(normalize_symbols(pd.Series(symbols)).tolist()))
+    unique_syms = [s for s in unique_syms if s]
+    formatted = ", ".join(f"NSE:{s}" for s in unique_syms)
+    safe_js_text = formatted.replace("\\", "\\\\").replace("`", "\\`").replace("$", "\\$")
+
+    components.html(
+        f"""
+        <div style="display:flex; align-items:center; gap:10px; margin:6px 0 10px 0; flex-wrap:wrap;">
+            <button id="copyBtn" onclick="copySyms()" style="
+                background:#1f6feb; color:#fff; border:none; border-radius:8px;
+                padding:8px 14px; font-size:13px; font-weight:600; cursor:pointer;">
+                {label} ({len(unique_syms)})
+            </button>
+            <span id="copyStatus" style="font-size:12px; color:#4caf50;"></span>
+        </div>
+        <script>
+        function copySyms() {{
+            const txt = `{safe_js_text}`;
+            const status = document.getElementById("copyStatus");
+            if (navigator.clipboard && navigator.clipboard.writeText) {{
+                navigator.clipboard.writeText(txt).then(() => {{
+                    status.textContent = "Copied!";
+                }}).catch(() => fallbackCopy(txt, status));
+            }} else {{
+                fallbackCopy(txt, status);
+            }}
+        }}
+        function fallbackCopy(txt, status) {{
+            const ta = document.createElement("textarea");
+            ta.value = txt;
+            document.body.appendChild(ta);
+            ta.select();
+            try {{
+                document.execCommand("copy");
+                status.textContent = "Copied!";
+            }} catch (e) {{
+                status.textContent = "Long-press box below to copy";
+            }}
+            document.body.removeChild(ta);
+        }}
+        </script>
+        """,
+        height=52,
+    )
+    with st.expander("View / Manual Copy List", expanded=False):
+        st.code(formatted, language=None)
+
+
 if st.button("🔄 Refresh Data Now"):
     st.cache_data.clear()
 
-with st.spinner("Fetching 3 months of NSE Bhavcopy, 52W Highs & Sectors..."):
-    raw_df = fetch_nse_bhavcopy_history(calendar_days=105)
+with st.spinner("Fetching NSE Bhavcopy, 52W Highs & Sectors..."):
+    raw_df = fetch_nse_bhavcopy_history(calendar_days=90)
     screener_map, sector_source = get_screener_sector_map(_sector_cache_key())
     sector_map = dict(load_sector_mapping())
-    # Primary source of truth: screener CSV / archive / parquet fallback
     sector_map.update(screener_map)
     df_52w, date_52w = fetch_nse_52w_high()
 
@@ -255,7 +308,7 @@ raw_df["Sector"] = norm_symbols.map(sector_map).fillna("Other / Mid-Smallcap")
 raw_df["Date"] = raw_df["DATE"].dt.strftime("%d-%b-%Y")
 
 
-def render_momentum_table(trading_days_count, key_prefix):
+def render_momentum_table(trading_days_count, key_prefix, enable_copy_unique=False):
     target_dates = unique_dates[-trading_days_count:]
     sub_df = raw_df[raw_df["DATE"].isin(target_dates)]
     hits = sub_df[
@@ -263,7 +316,10 @@ def render_momentum_table(trading_days_count, key_prefix):
         (sub_df["Avg_Val_Cr"] > min_turnover_cr)
     ].copy()
 
-    st.caption(f"Showing **{len(hits)}** triggers across **{hits['SYMBOL'].nunique()}** stocks ({target_dates[0].strftime('%d-%b')} to {target_dates[-1].strftime('%d-%b-%Y')}).")
+    st.caption(
+        f"Showing **{len(hits)}** triggers across **{hits['SYMBOL'].nunique()}** stocks "
+        f"({target_dates[0].strftime('%d-%b')} to {target_dates[-1].strftime('%d-%b-%Y')})."
+    )
 
     if hits.empty:
         st.info("No stocks matched the filter criteria in this timeframe.")
@@ -274,6 +330,9 @@ def render_momentum_table(trading_days_count, key_prefix):
     if sel_sec != "All Sectors":
         hits = hits[hits["Sector"] == sel_sec]
 
+    if enable_copy_unique:
+        render_copy_nse_symbols_button(hits["SYMBOL"].tolist())
+
     sec_counts = hits.groupby("Sector")["SYMBOL"].nunique().sort_values(ascending=False)
     st.markdown("**Top Sectors:** " + " | ".join([f"`{s} ({c})`" for s, c in sec_counts.head(6).items()]))
 
@@ -282,13 +341,13 @@ def render_momentum_table(trading_days_count, key_prefix):
     ].rename(columns={
         "SYMBOL": "Stock",
         "Gain_%": f"{lookback_days}D Gain %",
-        "Avg_Val_Cr": "5D Avg Val (Cr)",
+        "Avg_Val_Cr": f"{lookback_days}D Avg Val (Cr)",
         "CLOSE_PRICE": "Close (₹)"
     })
     st.dataframe(
         display_df.style.format({
             f"{lookback_days}D Gain %": "{:.2f}%",
-            "5D Avg Val (Cr)": "₹{:.1f}",
+            f"{lookback_days}D Avg Val (Cr)": "₹{:.1f}",
             "Close (₹)": "₹{:.2f}"
         }),
         use_container_width=True,
@@ -296,22 +355,65 @@ def render_momentum_table(trading_days_count, key_prefix):
     )
 
 
-tab_1w, tab_1m, tab_3m, tab_52w, tab_breadth = st.tabs([
+tab_1w, tab_1m, tab_weekly_sec, tab_52w, tab_breadth = st.tabs([
     "⚡ 1 Week (15%+)",
     "📅 1 Month (15%+)",
-    "🗓️ 3 Months (15%+)",
+    "📆 Weekly Sectors (2M)",
     "🏔️ Near 52W High",
     "📊 1M Breadth"
 ])
 
 with tab_1w:
-    render_momentum_table(5, "1w")
+    render_momentum_table(5, "1w", enable_copy_unique=False)
 
 with tab_1m:
-    render_momentum_table(22, "1m")
+    render_momentum_table(22, "1m", enable_copy_unique=True)
 
-with tab_3m:
-    render_momentum_table(63, "3m")
+with tab_weekly_sec:
+    st.subheader("📆 Weekly Top Sectors (Past 2 Months)")
+    cutoff_date = latest_date - timedelta(days=63)
+    w_df = raw_df[
+        (raw_df["DATE"] >= cutoff_date) &
+        (raw_df["Gain_%"] >= min_gain_pct) &
+        (raw_df["Avg_Val_Cr"] > min_turnover_cr)
+    ].copy()
+
+    if w_df.empty:
+        st.info("No momentum triggers found in the past 2 months with current filters.")
+    else:
+        week_starts = w_df["DATE"].dt.to_period("W-SUN").apply(lambda p: p.start_time)
+        w_df["Week_Start"] = week_starts
+        w_df["Week_Label"] = w_df["Week_Start"].dt.strftime("%d-%b-%Y")
+
+        grouped = (
+            w_df.groupby(["Week_Start", "Week_Label", "Sector"])["SYMBOL"]
+            .nunique()
+            .reset_index(name="Unique_Stocks")
+            .sort_values(["Week_Start", "Unique_Stocks", "Sector"], ascending=[False, False, True])
+        )
+
+        weekly_cards = []
+        for wk_label, grp in grouped.groupby("Week_Label", sort=False):
+            top_items = [f"{r['Sector']} ({r['Unique_Stocks']})" for _, r in grp.head(5).iterrows()]
+            weekly_cards.append({
+                "Week Starting": wk_label,
+                "Top Sectors (Unique Stocks)": " | ".join(top_items),
+                "Total Unique Stocks": int(w_df[w_df["Week_Label"] == wk_label]["SYMBOL"].nunique()),
+            })
+
+        st.dataframe(pd.DataFrame(weekly_cards), use_container_width=True, hide_index=True)
+
+        pivot_df = (
+            grouped.pivot(index="Sector", columns="Week_Label", values="Unique_Stocks")
+            .fillna(0)
+            .astype(int)
+        )
+        ordered_cols = [c["Week Starting"] for c in weekly_cards if c["Week Starting"] in pivot_df.columns]
+        pivot_df = pivot_df[ordered_cols]
+        pivot_df["2M Total"] = pivot_df.sum(axis=1)
+        pivot_df = pivot_df.sort_values("2M Total", ascending=False).head(20)
+        st.markdown("**Top 20 Sectors Breakdown (Unique Stocks per Week)**")
+        st.dataframe(pivot_df, use_container_width=True)
 
 with tab_52w:
     if df_52w.empty:
