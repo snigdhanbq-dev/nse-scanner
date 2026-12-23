@@ -235,7 +235,7 @@ with tab_3m:
 with tab_52w:
     if df_52w.empty:
         st.warning("Could not fetch NSE 52-Week High file right now. Try refreshing.")
-        if not df_52w.empty:
+    if not df_52w.empty:
         merged_52 = pd.merge(latest_day_df, df_52w, on="SYMBOL", how="inner")
         merged_52["Dist_52W_%"] = ((merged_52["52W_HIGH"] - merged_52["CLOSE_PRICE"]) / merged_52["52W_HIGH"]) * 100.0
         merged_52["Sector"] = merged_52["SYMBOL"].map(sector_map).fillna("Other / Mid-Smallcap")
