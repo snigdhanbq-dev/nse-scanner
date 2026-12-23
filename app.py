@@ -26,11 +26,11 @@ with st.expander("⚙️ Customize Filter Settings", expanded=False):
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
     "Accept": "text/csv,text/html,application/xhtml+xml,*/*",
-    "Referer": "https://www." + "https://nseindia.com",
+    "Referer": "https://nseindia.com",
 }
 
-NIFTY_BASE = "https://www." + "https://niftyindices.com"
-NSE_BASE = "https://nsearchives." + "https://nseindia.com"
+NIFTY_BASE = "https://niftyindices.com/IndexConstituent/"
+NSE_BASE = "https://nsearchives.nseindia.com/"
 
 @st.cache_data(ttl=86400)
 def load_sector_mapping():
@@ -235,4 +235,41 @@ with tab_3m:
 with tab_52w:
     if df_52w.empty:
         st.warning("Could not fetch NSE 52-Week High file right now. Try refreshing.")
-    else:
+        if not df_52w.empty:
+        merged_52 = pd.merge(latest_day_df, df_52w, on="SYMBOL", how="inner")
+        merged_52["Dist_52W_%"] = ((merged_52["52W_HIGH"] - merged_52["CLOSE_PRICE"]) / merged_52["52W_HIGH"]) * 100.0
+        merged_52["Sector"] = merged_52["SYMBOL"].map(sector_map).fillna("Other / Mid-Smallcap")
+
+        near_hits = merged_52[
+            (merged_52["Dist_52W_%"] <= near_52w_pct) &
+            (merged_52["Dist_52W_%"] >= -1.0) &
+            (merged_52["TURNOVER_CR"] >= min_52w_turnover_cr)
+        ].sort_values(["Dist_52W_%", "TURNOVER_CR"], ascending=[True, False])
+
+        st.caption(f"Stocks within **{near_52w_pct}%** of 52W High (as of {date_52w}) with turnover ≥ ₹{min_52w_turnover_cr} Cr: **{len(near_hits)}** stocks.")
+
+        sec_52_list = ["All Sectors"] + sorted(near_hits["Sector"].unique().tolist())
+        sel_sec_52 = st.selectbox("Filter 52W High by Sector", sec_52_list, key="sec_52w")
+        if sel_sec_52 != "All Sectors":
+            near_hits = near_hits[near_hits["Sector"] == sel_sec_52]
+
+        disp_52 = near_hits[
+            ["SYMBOL", "Sector", "CLOSE_PRICE", "52W_HIGH", "Dist_52W_%", "TURNOVER_CR"]
+        ].rename(columns={
+            "SYMBOL": "Stock",
+            "CLOSE_PRICE": "Close (₹)",
+            "52W_HIGH": "52W High (₹)",
+            "Dist_52W_%": "% From High",
+            "TURNOVER_CR": "Turnover (Cr)"
+        })
+        st.dataframe(
+            disp_52.style.format({
+                "Close (₹)": "₹{:.2f}",
+                "52W High (₹)": "₹{:.2f}",
+                "% From High": "{:.2f}%",
+                "Turnover (Cr)": "₹{:.1f}"
+            }),
+            use_container_width=True,
+            hide_index=True
+        )
+
