@@ -216,12 +216,14 @@ def render_momentum_table(trading_days_count, key_prefix):
         hide_index=True
     )
 
-tab_1w, tab_1m, tab_3m, tab_52w = st.tabs([
+tab_1w, tab_1m, tab_3m, tab_52w, tab_breadth = st.tabs([
     "⚡ 1 Week (15%+)",
     "📅 1 Month (15%+)",
     "🗓️ 3 Months (15%+)",
-    "🏔️ Near 52W High"
+    "🏔️ Near 52W High",
+    "📊 1M Breadth"
 ])
+
 
 with tab_1w:
     render_momentum_table(5, "1w")
@@ -272,4 +274,41 @@ with tab_52w:
             use_container_width=True,
             hide_index=True
         )
+with tab_breadth:
+    st.subheader("📊 Past 1-Month Daily Market Breadth (+/- 4%)")
+    breadth_dates = unique_dates[-22:]
+    b_df = raw_df[raw_df["DATE"].isin(breadth_dates)].copy()
+    b_df["Daily_Chg_%"] = ((b_df["CLOSE_PRICE"] - b_df["PREV_CLOSE"]) / b_df["PREV_CLOSE"]) * 100.0
+
+    daily_stats = []
+    for d in sorted(breadth_dates, reverse=True):
+        day_slice = b_df[b_df["DATE"] == d]
+        up_cnt = int((day_slice["Daily_Chg_%"] >= 4.0).sum())
+        dn_cnt = int((day_slice["Daily_Chg_%"] <= -4.0).sum())
+        rat = round(up_cnt / dn_cnt, 2) if dn_cnt > 0 else float(up_cnt)
+        signal = "🔴 Bearish (<0.4)" if rat < 0.4 else ("🟢 Bullish (>3.0)" if rat > 3.0 else "🟡 Neutral")
+        daily_stats.append({
+            "Date": d.strftime("%d-%b-%Y"),
+            "Up ≥ 4%": up_cnt,
+            "Down ≤ -4%": dn_cnt,
+            "Ratio": rat,
+            "Signal": signal
+        })
+
+    breadth_hist_df = pd.DataFrame(daily_stats)
+
+    def color_ratio(val):
+        if val < 0.4:
+            return "background-color: #4a1212; color: #ff4b4b; font-weight: bold;"
+        elif val > 3.0:
+            return "background-color: #0f3d24; color: #00c853; font-weight: bold;"
+        return "color: #ffa726; font-weight: bold;"
+
+    st.dataframe(
+        breadth_hist_df.style
+        .format({"Ratio": "{:.2f}"})
+        .applymap(color_ratio, subset=["Ratio"]),
+        use_container_width=True,
+        hide_index=True
+    )
 
