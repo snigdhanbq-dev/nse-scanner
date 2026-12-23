@@ -23,14 +23,16 @@ with st.expander("⚙️ Customize Filter Settings", expanded=False):
         near_52w_pct = st.number_input("Within % of 52-Week High", min_value=0.5, max_value=25.0, value=5.0, step=0.5)
         min_52w_turnover_cr = st.number_input("Min Turnover for 52W High (₹ Cr)", min_value=0.0, max_value=500.0, value=10.0, step=5.0)
 
+SLASH = chr(47)
+NSE_HOME = "https:" + SLASH * 2 + "https://nseindia.com"
+NIFTY_BASE = "https:" + SLASH * 2 + "https://niftyindices.com" + SLASH + "IndexConstituent" + SLASH
+NSE_ARCH = "https:" + SLASH * 2 + "https://nseindia.com" + SLASH
+
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
-    "Accept": "text/csv,text/html,application/xhtml+xml,*/*",
-    "Referer": "https://nseindia.com",
+    "Accept": "application/json,text/csv,text/html,*/*",
+    "Referer": NSE_HOME + SLASH,
 }
-
-NIFTY_BASE = "https://niftyindices.com/IndexConstituent/"
-NSE_BASE = "https://nsearchives.nseindia.com/"
 
 @st.cache_data(ttl=86400)
 def load_sector_mapping():
@@ -51,6 +53,32 @@ def load_sector_mapping():
             continue
     return sector_dict
 
+@st.cache_data(ttl=604800, show_spinner=False)
+def fetch_missing_sectors(missing_symbols):
+    extra_map = {}
+    if not missing_symbols:
+        return extra_map
+    session = requests.Session()
+    session.headers.update(HEADERS)
+    try:
+        session.get(NSE_HOME, timeout=8)
+    except Exception:
+        return extra_map
+
+    for sym in missing_symbols[:80]:
+        try:
+            api_url = NSE_HOME + SLASH + "api" + SLASH + f"quote-equity?symbol={sym}"
+            resp = session.get(api_url, timeout=5)
+            if resp.status_code == 200:
+                data = resp.json()
+                ind_info = data.get("industryInfo", {})
+                sec = ind_info.get("sector") or ind_info.get("basicIndustry") or ind_info.get("industry")
+                if sec:
+                    extra_map[sym] = str(sec).strip()
+        except Exception:
+            continue
+    return extra_map
+
 @st.cache_data(ttl=21600, show_spinner=False)
 def fetch_nse_bhavcopy_history(calendar_days=105):
     all_dfs = []
@@ -62,7 +90,7 @@ def fetch_nse_bhavcopy_history(calendar_days=105):
             continue
 
         date_str = dt.strftime("%d%m%Y")
-        url = NSE_BASE + f"products/content/sec_bhavdata_full_{date_str}.csv"
+        url = NSE_ARCH + "products" + SLASH + "content" + SLASH + f"sec_bhavdata_full_{date_str}.csv"
 
         try:
             resp = requests.get(url, headers=HEADERS, timeout=8)
@@ -97,7 +125,7 @@ def fetch_nse_52w_high():
         if dt.weekday() >= 5:
             continue
         date_str = dt.strftime("%d%m%Y")
-        url = NSE_BASE + f"content/CM_52_wk_High_low_{date_str}.csv"
+        url = NSE_ARCH + "content" + SLASH + f"CM_52_wk_High_low_{date_str}.csv"
         try:
             resp = requests.get(url, headers=HEADERS, timeout=8)
             if resp.status_code == 200 and "SYMBOL" in resp.text[:300]:
@@ -123,7 +151,7 @@ if st.button("🔄 Refresh Data Now"):
 
 with st.spinner("Fetching 3 months of NSE Bhavcopy, 52W Highs & Sectors..."):
     raw_df = fetch_nse_bhavcopy_history(calendar_days=105)
-    sector_map = load_sector_mapping()
+    sector_map = dict(load_sector_mapping())
     df_52w, date_52w = fetch_nse_52w_high()
 
 if raw_df.empty:
@@ -173,6 +201,15 @@ raw_df["Avg_Val_Cr"] = (
     raw_df.groupby("SYMBOL")["TURNOVER_CR"]
     .transform(lambda x: x.rolling(window=lookback_days).mean())
 )
+
+qualifying_syms = raw_df[
+    (raw_df["Gain_%"] >= min_gain_pct) & (raw_df["Avg_Val_Cr"] > min_turnover_cr)
+]["SYMBOL"].unique().tolist()
+missing_syms = [s for s in qualifying_syms if s not in sector_map]
+if missing_syms:
+    with st.spinner("Resolving sectors for mid/small-cap stocks..."):
+        sector_map.update(fetch_missing_sectors(tuple(sorted(missing_syms))))
+
 raw_df["Sector"] = raw_df["SYMBOL"].map(sector_map).fillna("Other / Mid-Smallcap")
 raw_df["Date"] = raw_df["DATE"].dt.strftime("%d-%b-%Y")
 
@@ -189,126 +226,4 @@ def render_momentum_table(trading_days_count, key_prefix):
     if hits.empty:
         st.info("No stocks matched the filter criteria in this timeframe.")
         return
-
-    sectors = ["All Sectors"] + sorted(hits["Sector"].unique().tolist())
-    sel_sec = st.selectbox("Filter by Sector", sectors, key=f"sec_{key_prefix}")
-    if sel_sec != "All Sectors":
-        hits = hits[hits["Sector"] == sel_sec]
-
-    sec_counts = hits.groupby("Sector")["SYMBOL"].nunique().sort_values(ascending=False)
-    st.markdown("**Top Sectors:** " + " | ".join([f"`{s} ({c})`" for s, c in sec_counts.head(6).items()]))
-
-    display_df = hits.sort_values(["DATE", "Gain_%"], ascending=[False, False])[
-        ["Date", "SYMBOL", "Sector", "Gain_%", "Avg_Val_Cr", "CLOSE_PRICE"]
-    ].rename(columns={
-        "SYMBOL": "Stock",
-        "Gain_%": f"{lookback_days}D Gain %",
-        "Avg_Val_Cr": "5D Avg Val (Cr)",
-        "CLOSE_PRICE": "Close (₹)"
-    })
-    st.dataframe(
-        display_df.style.format({
-            f"{lookback_days}D Gain %": "{:.2f}%",
-            "5D Avg Val (Cr)": "₹{:.1f}",
-            "Close (₹)": "₹{:.2f}"
-        }),
-        use_container_width=True,
-        hide_index=True
-    )
-
-tab_1w, tab_1m, tab_3m, tab_52w, tab_breadth = st.tabs([
-    "⚡ 1 Week (15%+)",
-    "📅 1 Month (15%+)",
-    "🗓️ 3 Months (15%+)",
-    "🏔️ Near 52W High",
-    "📊 1M Breadth"
-])
-
-
-with tab_1w:
-    render_momentum_table(5, "1w")
-
-with tab_1m:
-    render_momentum_table(22, "1m")
-
-with tab_3m:
-    render_momentum_table(63, "3m")
-
-with tab_52w:
-    if df_52w.empty:
-        st.warning("Could not fetch NSE 52-Week High file right now. Try refreshing.")
-    if not df_52w.empty:
-        merged_52 = pd.merge(latest_day_df, df_52w, on="SYMBOL", how="inner")
-        merged_52["Dist_52W_%"] = ((merged_52["52W_HIGH"] - merged_52["CLOSE_PRICE"]) / merged_52["52W_HIGH"]) * 100.0
-        merged_52["Sector"] = merged_52["SYMBOL"].map(sector_map).fillna("Other / Mid-Smallcap")
-
-        near_hits = merged_52[
-            (merged_52["Dist_52W_%"] <= near_52w_pct) &
-            (merged_52["Dist_52W_%"] >= -1.0) &
-            (merged_52["TURNOVER_CR"] >= min_52w_turnover_cr)
-        ].sort_values(["Dist_52W_%", "TURNOVER_CR"], ascending=[True, False])
-
-        st.caption(f"Stocks within **{near_52w_pct}%** of 52W High (as of {date_52w}) with turnover ≥ ₹{min_52w_turnover_cr} Cr: **{len(near_hits)}** stocks.")
-
-        sec_52_list = ["All Sectors"] + sorted(near_hits["Sector"].unique().tolist())
-        sel_sec_52 = st.selectbox("Filter 52W High by Sector", sec_52_list, key="sec_52w")
-        if sel_sec_52 != "All Sectors":
-            near_hits = near_hits[near_hits["Sector"] == sel_sec_52]
-
-        disp_52 = near_hits[
-            ["SYMBOL", "Sector", "CLOSE_PRICE", "52W_HIGH", "Dist_52W_%", "TURNOVER_CR"]
-        ].rename(columns={
-            "SYMBOL": "Stock",
-            "CLOSE_PRICE": "Close (₹)",
-            "52W_HIGH": "52W High (₹)",
-            "Dist_52W_%": "% From High",
-            "TURNOVER_CR": "Turnover (Cr)"
-        })
-        st.dataframe(
-            disp_52.style.format({
-                "Close (₹)": "₹{:.2f}",
-                "52W High (₹)": "₹{:.2f}",
-                "% From High": "{:.2f}%",
-                "Turnover (Cr)": "₹{:.1f}"
-            }),
-            use_container_width=True,
-            hide_index=True
-        )
-with tab_breadth:
-    st.subheader("📊 Past 1-Month Daily Market Breadth (+/- 4%)")
-    breadth_dates = unique_dates[-22:]
-    b_df = raw_df[raw_df["DATE"].isin(breadth_dates)].copy()
-    b_df["Daily_Chg_%"] = ((b_df["CLOSE_PRICE"] - b_df["PREV_CLOSE"]) / b_df["PREV_CLOSE"]) * 100.0
-
-    daily_stats = []
-    for d in sorted(breadth_dates, reverse=True):
-        day_slice = b_df[b_df["DATE"] == d]
-        up_cnt = int((day_slice["Daily_Chg_%"] >= 4.0).sum())
-        dn_cnt = int((day_slice["Daily_Chg_%"] <= -4.0).sum())
-        rat = round(up_cnt / dn_cnt, 2) if dn_cnt > 0 else float(up_cnt)
-        signal = "🔴 Bearish (<0.4)" if rat < 0.4 else ("🟢 Bullish (>3.0)" if rat > 3.0 else "🟡 Neutral")
-        daily_stats.append({
-            "Date": d.strftime("%d-%b-%Y"),
-            "Up ≥ 4%": up_cnt,
-            "Down ≤ -4%": dn_cnt,
-            "Ratio": rat,
-            "Signal": signal
-        })
-
-    breadth_hist_df = pd.DataFrame(daily_stats)
-
-    def color_ratio(val):
-        if val < 0.4:
-            return "background-color: #4a1212; color: #ff4b4b; font-weight: bold;"
-        elif val > 3.0:
-            return "background-color: #0f3d24; color: #00c853; font-weight: bold;"
-        return "color: #ffa726; font-weight: bold;"
-
-    st.dataframe(
-        breadth_hist_df.style
-        .format({"Ratio": "{:.2f}"})
-        .map(color_ratio, subset=["Ratio"]),
-        use_container_width=True,
-        hide_index=True
-    )
 
