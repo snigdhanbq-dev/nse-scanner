@@ -1,0 +1,238 @@
+import io
+from datetime import datetime, timedelta
+import pandas as pd
+import requests
+import streamlit as st
+
+st.set_page_config(
+    page_title="NSE Pro Momentum & Breadth",
+    page_icon="📈",
+    layout="wide",
+    initial_sidebar_state="collapsed",
+)
+
+st.title("📈 NSE Momentum, Breadth & 52W High")
+
+with st.expander("⚙️ Customize Filter Settings", expanded=False):
+    col1, col2 = st.columns(2)
+    with col1:
+        min_gain_pct = st.number_input("Min Momentum Gain (%)", min_value=1.0, max_value=100.0, value=15.0, step=1.0)
+        lookback_days = st.number_input("Momentum Window (Trading Days)", min_value=2, max_value=30, value=5, step=1)
+    with col2:
+        min_turnover_cr = st.number_input("Min Avg Traded Value (₹ Cr)", min_value=1.0, max_value=1000.0, value=50.0, step=5.0)
+        near_52w_pct = st.number_input("Within % of 52-Week High", min_value=0.5, max_value=25.0, value=5.0, step=0.5)
+        min_52w_turnover_cr = st.number_input("Min Turnover for 52W High (₹ Cr)", min_value=0.0, max_value=500.0, value=10.0, step=5.0)
+
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
+    "Accept": "text/csv,text/html,application/xhtml+xml,*/*",
+    "Referer": "https://www." + "https://nseindia.com",
+}
+
+NIFTY_BASE = "https://www." + "https://niftyindices.com"
+NSE_BASE = "https://nsearchives." + "https://nseindia.com"
+
+@st.cache_data(ttl=86400)
+def load_sector_mapping():
+    sector_dict = {}
+    files = ["ind_nifty500list.csv", "ind_niftytotalmarket_list.csv"]
+    for fname in files:
+        try:
+            r = requests.get(NIFTY_BASE + fname, headers=HEADERS, timeout=10)
+            if r.status_code == 200 and "Symbol" in r.text[:200]:
+                df_idx = pd.read_csv(io.StringIO(r.text))
+                df_idx.columns = [c.strip() for c in df_idx.columns]
+                for _, row in df_idx.iterrows():
+                    sym = str(row.get("Symbol", "")).strip()
+                    ind = str(row.get("Industry", "")).strip()
+                    if sym and ind and sym not in sector_dict:
+                        sector_dict[sym] = ind
+        except Exception:
+            continue
+    return sector_dict
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def fetch_nse_bhavcopy_history(calendar_days=105):
+    all_dfs = []
+    today = datetime.now()
+
+    for i in range(calendar_days):
+        dt = today - timedelta(days=i)
+        if dt.weekday() >= 5:
+            continue
+
+        date_str = dt.strftime("%d%m%Y")
+        url = NSE_BASE + f"products/content/sec_bhavdata_full_{date_str}.csv"
+
+        try:
+            resp = requests.get(url, headers=HEADERS, timeout=8)
+            if resp.status_code == 200 and "SYMBOL" in resp.text[:150]:
+                temp_df = pd.read_csv(io.StringIO(resp.text))
+                temp_df.columns = [c.strip() for c in temp_df.columns]
+                temp_df["SYMBOL"] = temp_df["SYMBOL"].astype(str).str.strip()
+                temp_df["SERIES"] = temp_df["SERIES"].astype(str).str.strip()
+
+                temp_df = temp_df[temp_df["SERIES"] == "EQ"].copy()
+                temp_df["DATE"] = pd.to_datetime(dt.strftime("%Y-%m-%d"))
+                temp_df["CLOSE_PRICE"] = pd.to_numeric(temp_df["CLOSE_PRICE"], errors="coerce")
+                temp_df["PREV_CLOSE"] = pd.to_numeric(temp_df["PREV_CLOSE"], errors="coerce")
+                temp_df["TURNOVER_CR"] = pd.to_numeric(temp_df["TURNOVER_LACS"], errors="coerce") / 100.0
+
+                all_dfs.append(temp_df[["SYMBOL", "DATE", "CLOSE_PRICE", "PREV_CLOSE", "TURNOVER_CR"]])
+        except Exception:
+            continue
+
+    if not all_dfs:
+        return pd.DataFrame()
+
+    combined = pd.concat(all_dfs, ignore_index=True)
+    combined = combined.sort_values(["SYMBOL", "DATE"]).reset_index(drop=True)
+    return combined
+
+@st.cache_data(ttl=21600, show_spinner=False)
+def fetch_nse_52w_high():
+    today = datetime.now()
+    for i in range(10):
+        dt = today - timedelta(days=i)
+        if dt.weekday() >= 5:
+            continue
+        date_str = dt.strftime("%d%m%Y")
+        url = NSE_BASE + f"content/CM_52_wk_High_low_{date_str}.csv"
+        try:
+            resp = requests.get(url, headers=HEADERS, timeout=8)
+            if resp.status_code == 200 and "SYMBOL" in resp.text[:300]:
+                lines = resp.text.splitlines()
+                start_idx = next(
+                    (idx for idx, line in enumerate(lines) if line.startswith('"SYMBOL"') or line.startswith("SYMBOL")),
+                    0,
+                )
+                df_52 = pd.read_csv(io.StringIO("\n".join(lines[start_idx:])))
+                df_52.columns = [c.strip().strip('"') for c in df_52.columns]
+                if "SYMBOL" in df_52.columns and "Adjusted_52_Week_High" in df_52.columns:
+                    df_52["SYMBOL"] = df_52["SYMBOL"].astype(str).str.strip()
+                    df_52["SERIES"] = df_52["SERIES"].astype(str).str.strip()
+                    df_52 = df_52[df_52["SERIES"] == "EQ"].copy()
+                    df_52["52W_HIGH"] = pd.to_numeric(df_52["Adjusted_52_Week_High"], errors="coerce")
+                    return df_52[["SYMBOL", "52W_HIGH"]], dt.strftime("%d-%b-%Y")
+        except Exception:
+            continue
+    return pd.DataFrame(), ""
+
+if st.button("🔄 Refresh Data Now"):
+    st.cache_data.clear()
+
+with st.spinner("Fetching 3 months of NSE Bhavcopy, 52W Highs & Sectors..."):
+    raw_df = fetch_nse_bhavcopy_history(calendar_days=105)
+    sector_map = load_sector_mapping()
+    df_52w, date_52w = fetch_nse_52w_high()
+
+if raw_df.empty:
+    st.error("Could not fetch NSE archive files right now. NSE may be updating EOD files. Tap Refresh in a few minutes.")
+    st.stop()
+
+unique_dates = sorted(raw_df["DATE"].unique())
+latest_date = unique_dates[-1]
+latest_day_df = raw_df[raw_df["DATE"] == latest_date].copy()
+
+latest_day_df["Daily_Chg_%"] = ((latest_day_df["CLOSE_PRICE"] - latest_day_df["PREV_CLOSE"]) / latest_day_df["PREV_CLOSE"]) * 100.0
+up_4_count = int((latest_day_df["Daily_Chg_%"] >= 4.0).sum())
+down_4_count = int((latest_day_df["Daily_Chg_%"] <= -4.0).sum())
+breadth_ratio = round(up_4_count / down_4_count, 2) if down_4_count > 0 else float(up_4_count)
+
+if breadth_ratio < 0.4:
+    bg_color = "#4a1212"
+    border_color = "#ff4b4b"
+    status_label = "🔴 Bearish Breadth (< 0.4)"
+elif breadth_ratio > 3.0:
+    bg_color = "#0f3d24"
+    border_color = "#00c853"
+    status_label = "🟢 Bullish Breadth (> 3.0)"
+else:
+    bg_color = "#262730"
+    border_color = "#ffa726"
+    status_label = "🟡 Neutral Breadth (0.4 – 3.0)"
+
+st.markdown(
+    f"""
+    <div style="background-color:{bg_color}; border:2px solid {border_color}; border-radius:12px; padding:14px; margin-bottom:16px;">
+        <div style="font-size:13px; color:#cccccc; margin-bottom:4px;">
+            Market Breadth ({latest_date.strftime('%d-%b-%Y')}) • <b>{status_label}</b>
+        </div>
+        <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px;">
+            <div><span style="font-size:13px; color:#aaa;">Up ≥ 4%:</span> <b style="font-size:20px; color:#4caf50;">{up_4_count}</b></div>
+            <div><span style="font-size:13px; color:#aaa;">Down ≤ -4%:</span> <b style="font-size:20px; color:#ff5252;">{down_4_count}</b></div>
+            <div><span style="font-size:13px; color:#aaa;">Up/Down Ratio:</span> <b style="font-size:22px; color:{border_color};">{breadth_ratio:.2f}</b></div>
+        </div>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
+
+raw_df["Gain_%"] = raw_df.groupby("SYMBOL")["CLOSE_PRICE"].pct_change(periods=lookback_days) * 100.0
+raw_df["Avg_Val_Cr"] = (
+    raw_df.groupby("SYMBOL")["TURNOVER_CR"]
+    .transform(lambda x: x.rolling(window=lookback_days).mean())
+)
+raw_df["Sector"] = raw_df["SYMBOL"].map(sector_map).fillna("Other / Mid-Smallcap")
+raw_df["Date"] = raw_df["DATE"].dt.strftime("%d-%b-%Y")
+
+def render_momentum_table(trading_days_count, key_prefix):
+    target_dates = unique_dates[-trading_days_count:]
+    sub_df = raw_df[raw_df["DATE"].isin(target_dates)]
+    hits = sub_df[
+        (sub_df["Gain_%"] >= min_gain_pct) &
+        (sub_df["Avg_Val_Cr"] > min_turnover_cr)
+    ].copy()
+
+    st.caption(f"Showing **{len(hits)}** triggers across **{hits['SYMBOL'].nunique()}** stocks ({target_dates[0].strftime('%d-%b')} to {target_dates[-1].strftime('%d-%b-%Y')}).")
+
+    if hits.empty:
+        st.info("No stocks matched the filter criteria in this timeframe.")
+        return
+
+    sectors = ["All Sectors"] + sorted(hits["Sector"].unique().tolist())
+    sel_sec = st.selectbox("Filter by Sector", sectors, key=f"sec_{key_prefix}")
+    if sel_sec != "All Sectors":
+        hits = hits[hits["Sector"] == sel_sec]
+
+    sec_counts = hits.groupby("Sector")["SYMBOL"].nunique().sort_values(ascending=False)
+    st.markdown("**Top Sectors:** " + " | ".join([f"`{s} ({c})`" for s, c in sec_counts.head(6).items()]))
+
+    display_df = hits.sort_values(["DATE", "Gain_%"], ascending=[False, False])[
+        ["Date", "SYMBOL", "Sector", "Gain_%", "Avg_Val_Cr", "CLOSE_PRICE"]
+    ].rename(columns={
+        "SYMBOL": "Stock",
+        "Gain_%": f"{lookback_days}D Gain %",
+        "Avg_Val_Cr": "5D Avg Val (Cr)",
+        "CLOSE_PRICE": "Close (₹)"
+    })
+    st.dataframe(
+        display_df.style.format({
+            f"{lookback_days}D Gain %": "{:.2f}%",
+            "5D Avg Val (Cr)": "₹{:.1f}",
+            "Close (₹)": "₹{:.2f}"
+        }),
+        use_container_width=True,
+        hide_index=True
+    )
+
+tab_1w, tab_1m, tab_3m, tab_52w = st.tabs([
+    "⚡ 1 Week (15%+)",
+    "📅 1 Month (15%+)",
+    "🗓️ 3 Months (15%+)",
+    "🏔️ Near 52W High"
+])
+
+with tab_1w:
+    render_momentum_table(5, "1w")
+
+with tab_1m:
+    render_momentum_table(22, "1m")
+
+with tab_3m:
+    render_momentum_table(63, "3m")
+
+with tab_52w:
+    if df_52w.empty:
+        st.warning("Could not fetch NSE 52-Week High file right now. Try refreshing.")
+    else:
