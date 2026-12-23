@@ -307,7 +307,7 @@ with tab_breadth:
     st.dataframe(
         breadth_hist_df.style
         .format({"Ratio": "{:.2f}"})
-        .applymap(color_ratio, subset=["Ratio"]),
+        .map(color_ratio, subset=["Ratio"]),
         use_container_width=True,
         hide_index=True
     )
