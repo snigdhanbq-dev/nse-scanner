@@ -454,14 +454,6 @@ with tab_rs:
         merged_rs["Shift"] = merged_rs["1M_Rank"] - merged_rs["1W_Rank"]
         merged_rs = merged_rs.sort_values(["1W_Rank", "1M_Rank", "Sector"]).reset_index(drop=True)
 
-        col_1w, col_1m = st.columns(2)
-        with col_1w:
-            st.caption("1W RS ≥ 80 Count (Top 15)")
-            st.bar_chart(rs_1w.set_index("Sector")["RS80_Count"].head(15))
-        with col_1m:
-            st.caption("1M RS ≥ 80 Count (Top 15)")
-            st.bar_chart(rs_1m.set_index("Sector")["RS80_Count"].head(15))
-
         st.dataframe(
             merged_rs[["1W_Rank", "1M_Rank", "Shift", "Sector", "1W_RS80", "1M_RS80"]].style.format({
                 "Shift": "{:+d}",
