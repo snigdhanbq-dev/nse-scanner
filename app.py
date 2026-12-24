@@ -547,13 +547,16 @@ with tab_rs:
         )
 
         st.divider()
-        st.subheader("🎯 RS ≥ 80 Stocks in Top 7 Sectors (1W First, Then 1M)")
+        st.subheader("🎯 RS ≥ 80 Stocks — Top 7 1W (incl. Common) + Remaining Top 7 1M")
 
         if stocks_1w.empty or stocks_1m.empty:
             st.info("No RS ≥ 80 stocks available for the Top-7 sector filter.")
         else:
             top7_1w_sectors = rs_1w.head(7)["Sector"].tolist()
             top7_1m_sectors = rs_1m.head(7)["Sector"].tolist()
+            top7_1w_set = set(top7_1w_sectors)
+            rem_1m_sectors = [s for s in top7_1m_sectors if s not in top7_1w_set]
+
             rank_1w_map = dict(zip(rs_1w["Sector"], rs_1w["Rank"]))
             rank_1m_map = dict(zip(rs_1m["Sector"], rs_1m["Rank"]))
 
@@ -566,30 +569,28 @@ with tab_rs:
                 for sym, row in stocks_1m.sort_values("Stock_RS_Pct", ascending=False).groupby("SYMBOL", sort=False).head(1).set_index("SYMBOL").iterrows()
             }
 
-            sector_groups = []
-            seen_sectors = set()
-            for sec in top7_1w_sectors:
-                if sec not in seen_sectors:
-                    seen_sectors.add(sec)
-                    tag = "1W + 1M" if sec in top7_1m_sectors else "1W Top 7"
-                    sector_groups.append(("1W", sec, tag))
-            for sec in top7_1m_sectors:
-                if sec not in seen_sectors:
-                    seen_sectors.add(sec)
-                    sector_groups.append(("1M", sec, "1M Top 7"))
+            ordered_sectors = [("1W Top 7", sec) for sec in top7_1w_sectors] + [
+                ("1M Top 7 (Rest)", sec) for sec in rem_1m_sectors
+            ]
 
+            combined_rows = []
             ordered_symbols = []
-            group_rows = {}
-            for grp, sec, tag in sector_groups:
-                src_stocks = stocks_1w[stocks_1w["Sector"] == sec] if grp == "1W" else stocks_1m[stocks_1m["Sector"] == sec]
+            for bucket, sec in ordered_sectors:
+                src_stocks = stocks_1w[stocks_1w["Sector"] == sec] if bucket == "1W Top 7" else stocks_1m[stocks_1m["Sector"] == sec]
                 syms = src_stocks.sort_values("Stock_RS_Pct", ascending=False)["SYMBOL"].unique().tolist()
-                rows = []
+                rk_1w = int(rank_1w_map[sec]) if sec in rank_1w_map else None
+                rk_1m = int(rank_1m_map[sec]) if sec in rank_1m_map else None
+
                 for sym in syms:
                     r1w = s1w_map.get(sym)
                     r1m = s1m_map.get(sym)
                     close_val = r1w["P_END"] if r1w is not None else (r1m["P_END"] if r1m is not None else None)
                     to_val = r1w["AVG_10D_TO_CR"] if r1w is not None else (r1m["AVG_10D_TO_CR"] if r1m is not None else None)
-                    rows.append({
+                    combined_rows.append({
+                        "Bucket": bucket,
+                        "Sector": sec,
+                        "1W_Rk": rk_1w,
+                        "1M_Rk": rk_1m,
                         "Stock": sym,
                         "1W_RS": float(r1w["Stock_RS_Pct"]) if r1w is not None else None,
                         "1M_RS": float(r1m["Stock_RS_Pct"]) if r1m is not None else None,
@@ -599,47 +600,35 @@ with tab_rs:
                         "Close (₹)": float(close_val) if close_val is not None else None,
                     })
                     ordered_symbols.append(sym)
-                group_rows[(grp, sec)] = (tag, pd.DataFrame(rows))
+
+            combined_df = pd.DataFrame(combined_rows)
 
             st.caption(
-                f"1W Top 7 (shown first): `{', '.join(top7_1w_sectors)}` • "
-                f"1M Top 7 (shown after): `{', '.join(top7_1m_sectors)}`"
+                f"1W Top 7 (incl. common): `{', '.join(top7_1w_sectors)}` • "
+                f"1M Top 7 remaining: `{', '.join(rem_1m_sectors) if rem_1m_sectors else 'None'}` • "
+                f"Rows: **{len(combined_df)}**"
             )
             render_copy_nse_symbols_button(
                 ordered_symbols,
-                label="📋 Copy Sector-Ordered RS≥80 List",
-                key_suffix="rs_top7_sectorwise",
+                label="📋 Copy Combined Top-7 RS≥80 List",
+                key_suffix="rs_top7_combined_table",
                 preserve_order=True,
             )
 
-            for grp_label, section_title in [("1W", "⚡ 1-Week Top 7 Sectors"), ("1M", "📅 1-Month Top 7 Sectors (Excl. Overlap Above)")]:
-                items = [(sec, tag, df_sec) for (g, sec), (tag, df_sec) in group_rows.items() if g == grp_label]
-                if not items:
-                    continue
-                st.markdown(f"### {section_title}")
-                for idx, (sec, tag, df_sec) in enumerate(items):
-                    rk_txt = f"1W #{rank_1w_map[sec]}" if grp_label == "1W" else f"1M #{rank_1m_map[sec]}"
-                    if sec in rank_1w_map and sec in rank_1m_map and grp_label == "1W":
-                        rk_txt += f" / 1M #{rank_1m_map[sec]}"
-                    with st.expander(f"{rk_txt} — {sec} ({len(df_sec)} stocks • {tag})", expanded=(grp_label == "1W" and idx == 0)):
-                        render_copy_nse_symbols_button(
-                            df_sec["Stock"].tolist(),
-                            label=f"📋 Copy {sec}",
-                            key_suffix=f"rs_sec_{grp_label}_{sec}",
-                            preserve_order=True,
-                        )
-                        st.dataframe(
-                            df_sec.style.format({
-                                "1W_RS": "{:.1f}",
-                                "1M_RS": "{:.1f}",
-                                "1W_Ret_%": "{:.2f}%",
-                                "1M_Ret_%": "{:.2f}%",
-                                "10D Avg TO (Cr)": "₹{:.1f}",
-                                "Close (₹)": "₹{:.2f}",
-                            }, na_rep="—"),
-                            use_container_width=True,
-                            hide_index=True,
-                        )
+            st.dataframe(
+                combined_df.style.format({
+                    "1W_Rk": "{:.0f}",
+                    "1M_Rk": "{:.0f}",
+                    "1W_RS": "{:.1f}",
+                    "1M_RS": "{:.1f}",
+                    "1W_Ret_%": "{:.2f}%",
+                    "1M_Ret_%": "{:.2f}%",
+                    "10D Avg TO (Cr)": "₹{:.1f}",
+                    "Close (₹)": "₹{:.2f}",
+                }, na_rep="—"),
+                use_container_width=True,
+                hide_index=True,
+            )
 
 with tab_52w:
     if df_52w.empty:
