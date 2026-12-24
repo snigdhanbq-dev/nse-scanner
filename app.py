@@ -9,13 +9,13 @@ import streamlit.components.v1 as components
 from scripts.sector_source import load_sector_metadata, normalize_symbols
 
 st.set_page_config(
-    page_title="AD — NSE Momentum & Breadth",
-    page_icon="📈",
+    page_title="🇮🇳 AD EOD DASHBOARD",
+    page_icon="🇮🇳",
     layout="wide",
     initial_sidebar_state="collapsed",
 )
 
-st.title("📈 AD — NSE Momentum, Breadth & 52W High")
+st.title("🇮🇳 AD EOD DASHBOARD")
 
 with st.expander("⚙️ Customize Filter Settings", expanded=False):
     col1, col2 = st.columns(2)
@@ -33,6 +33,7 @@ SLASH = chr(47)
 NSE_HOME = "https:" + SLASH * 2 + "www." + "nse" + "india.com"
 NIFTY_BASE = "https:" + SLASH * 2 + "www." + "nifty" + "indices.com" + SLASH + "IndexConstituent" + SLASH
 NSE_ARCH = "https:" + SLASH * 2 + "nsearchives." + "nse" + "india.com" + SLASH
+EQUITY_L_URL = NSE_ARCH + "content" + SLASH + "equities" + SLASH + "EQUITY_L.csv"
 
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
@@ -45,7 +46,9 @@ def _sector_cache_key() -> str:
     parts = []
     for p in (
         Path("data/screener_stocks.csv"),
+        Path("screener_stocks.csv"),
         Path("data/symbol_metadata.parquet"),
+        Path("data/EQUITY_L.csv"),
     ):
         if p.exists():
             st_ = p.stat()
@@ -61,11 +64,72 @@ def _sector_cache_key() -> str:
 
 
 @st.cache_data(show_spinner=False)
-def get_screener_sector_map(cache_key: str) -> tuple[dict[str, str], str]:
-    df, src = load_sector_metadata(archive_on_change=False)
-    if df.empty:
-        return {}, src
-    return dict(zip(df["symbol"], df["sector"])), src
+def get_screener_fundamentals(cache_key: str) -> tuple[pd.DataFrame, str]:
+    for candidate in (Path("data/screener_stocks.csv"), Path("screener_stocks.csv")):
+        if candidate.exists():
+            df = pd.read_csv(candidate)
+            df.columns = [c.strip() for c in df.columns]
+            sym_col = "Instrument" if "Instrument" in df.columns else ("SYMBOL" if "SYMBOL" in df.columns else None)
+            if sym_col:
+                df["SYMBOL"] = normalize_symbols(df[sym_col])
+                df["MCAP_CR"] = pd.to_numeric(df.get("Market Cap (Cr)"), errors="coerce")
+                df["SNAP_TO_CR"] = pd.to_numeric(df.get("Trade Value (Cr)"), errors="coerce")
+                df["SECTOR_SNAP"] = df.get("Sector", "").astype(str).str.strip()
+                df = df[df["SYMBOL"] != ""].drop_duplicates(subset=["SYMBOL"], keep="first")
+                return df[["SYMBOL", "MCAP_CR", "SNAP_TO_CR", "SECTOR_SNAP"]], str(candidate)
+
+    meta_df, src = load_sector_metadata(archive_on_change=False)
+    if meta_df.empty:
+        return pd.DataFrame(columns=["SYMBOL", "MCAP_CR", "SNAP_TO_CR", "SECTOR_SNAP"]), src
+    out = pd.DataFrame({
+        "SYMBOL": normalize_symbols(meta_df["symbol"]),
+        "MCAP_CR": pd.to_numeric(meta_df.get("market_cap_cr"), errors="coerce"),
+        "SNAP_TO_CR": pd.NA,
+        "SECTOR_SNAP": meta_df.get("sector", "").astype(str).str.strip(),
+    })
+    return out, src
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def fetch_nse_equity_list(cache_key: str) -> tuple[pd.DataFrame, str]:
+    df_eq = pd.DataFrame()
+    source = ""
+
+    try:
+        resp = requests.get(EQUITY_L_URL, headers=HEADERS, timeout=12)
+        if resp.status_code == 200 and "SYMBOL" in resp.text[:300]:
+            df_eq = pd.read_csv(io.StringIO(resp.text))
+            source = "NSE EQUITY_L.csv (live)"
+    except Exception:
+        df_eq = pd.DataFrame()
+
+    if df_eq.empty:
+        local_eq = Path("data/EQUITY_L.csv")
+        if local_eq.exists():
+            df_eq = pd.read_csv(local_eq)
+            source = "data/EQUITY_L.csv (local)"
+
+    if df_eq.empty:
+        return pd.DataFrame(), "unavailable"
+
+    df_eq.columns = [c.strip().strip('"') for c in df_eq.columns]
+    sym_col = next((c for c in df_eq.columns if c.upper() == "SYMBOL"), None)
+    name_col = next((c for c in df_eq.columns if "NAME" in c.upper()), None)
+    series_col = next((c for c in df_eq.columns if c.upper() == "SERIES"), None)
+    date_col = next((c for c in df_eq.columns if "LISTING" in c.upper()), None)
+
+    if not sym_col or not date_col:
+        return pd.DataFrame(), source
+
+    out = pd.DataFrame()
+    out["SYMBOL"] = normalize_symbols(df_eq[sym_col])
+    out["Company Name"] = df_eq[name_col].astype(str).str.strip() if name_col else out["SYMBOL"]
+    out["SERIES"] = df_eq[series_col].astype(str).str.strip().str.upper() if series_col else "EQ"
+    out["LISTING_DATE"] = pd.to_datetime(df_eq[date_col], errors="coerce")
+
+    out = out[(out["SERIES"] == "EQ") & (out["SYMBOL"] != "") & out["LISTING_DATE"].notna()].copy()
+    out = out.drop_duplicates(subset=["SYMBOL"], keep="first")
+    return out, source
 
 
 @st.cache_data(ttl=86400)
@@ -316,18 +380,26 @@ def compute_stock_rs_window(
 if st.button("🔄 Refresh Data Now"):
     st.cache_data.clear()
 
-with st.spinner("Fetching NSE Bhavcopy, 52W Highs & Sectors..."):
+cache_key = _sector_cache_key()
+
+with st.spinner("Fetching NSE Bhavcopy, 52W Highs, EQUITY_L & Sectors..."):
     raw_df = fetch_nse_bhavcopy_history(calendar_days=90)
-    screener_map, sector_source = get_screener_sector_map(_sector_cache_key())
+    fund_df, sector_source = get_screener_fundamentals(cache_key)
+    screener_map = (
+        dict(zip(fund_df["SYMBOL"], fund_df["SECTOR_SNAP"]))
+        if not fund_df.empty and "SECTOR_SNAP" in fund_df.columns
+        else {}
+    )
     sector_map = dict(load_sector_mapping())
-    sector_map.update(screener_map)
+    sector_map.update({k: v for k, v in screener_map.items() if v})
     df_52w, date_52w = fetch_nse_52w_high()
+    eq_list_df, eq_source = fetch_nse_equity_list(cache_key)
 
 if raw_df.empty:
     st.error("Could not fetch NSE archive files right now. NSE may be updating EOD files. Tap Refresh in a few minutes.")
     st.stop()
 
-st.caption(f"Sector source: `{sector_source}` ({len(screener_map)} screener symbols)")
+st.caption(f"Sector/Cap source: `{sector_source}` ({len(screener_map)} symbols) • IPO source: `{eq_source}`")
 
 unique_dates = sorted(raw_df["DATE"].unique())
 latest_date = unique_dates[-1]
@@ -339,17 +411,11 @@ down_4_count = int((latest_day_df["Daily_Chg_%"] <= -4.0).sum())
 breadth_ratio = round(up_4_count / down_4_count, 2) if down_4_count > 0 else float(up_4_count)
 
 if breadth_ratio < 0.4:
-    bg_color = "#4a1212"
-    border_color = "#ff4b4b"
-    status_label = "🔴 Bearish Breadth (< 0.4)"
+    bg_color, border_color, status_label = "#4a1212", "#ff4b4b", "🔴 Bearish Breadth (< 0.4)"
 elif breadth_ratio > 3.0:
-    bg_color = "#0f3d24"
-    border_color = "#00c853"
-    status_label = "🟢 Bullish Breadth (> 3.0)"
+    bg_color, border_color, status_label = "#0f3d24", "#00c853", "🟢 Bullish Breadth (> 3.0)"
 else:
-    bg_color = "#262730"
-    border_color = "#ffa726"
-    status_label = "🟡 Neutral Breadth (0.4 – 3.0)"
+    bg_color, border_color, status_label = "#262730", "#ffa726", "🟡 Neutral Breadth (0.4 – 3.0)"
 
 st.markdown(
     f"""
@@ -433,11 +499,12 @@ def render_momentum_table(trading_days_count, key_prefix, enable_copy_unique=Fal
     )
 
 
-tab_1w, tab_1m, tab_up6, tab_rs, tab_52w, tab_breadth = st.tabs([
+tab_1w, tab_1m, tab_up6, tab_rs, tab_ipo, tab_52w, tab_breadth = st.tabs([
     "⚡ 1 Week (15%+)",
     "📅 1 Month (15%+)",
     "🚀 Up ≥6% (5D)",
     "📈 RS Sector Rank",
+    "🆕 IPO (6M)",
     "🏔️ Near 52W High",
     "📊 1M Breadth"
 ])
@@ -629,6 +696,90 @@ with tab_rs:
                 use_container_width=True,
                 hide_index=True,
             )
+
+with tab_ipo:
+    st.subheader("🆕 IPO Stocks Listed in Last 6 Months (EQUITY_L + Fundamentals)")
+    if eq_list_df.empty:
+        st.warning("EQUITY_L.csv could not be fetched live and no local `data/EQUITY_L.csv` was found.")
+    else:
+        f_col1, f_col2, f_col3 = st.columns(3)
+        with f_col1:
+            ipo_days = st.number_input("Listing Lookback (Days)", min_value=30, max_value=365, value=180, step=15, key="ipo_days")
+        with f_col2:
+            min_mcap_cr = st.number_input("Min Market Cap (₹ Cr)", min_value=0.0, max_value=500000.0, value=500.0, step=50.0, key="ipo_mcap")
+        with f_col3:
+            min_avg_tv_cr = st.number_input("Min Avg Trade Value (₹ Cr)", min_value=0.0, max_value=1000.0, value=10.0, step=2.0, key="ipo_tv")
+
+        cutoff_date = latest_date - timedelta(days=int(ipo_days))
+        recent_ipos = eq_list_df[eq_list_df["LISTING_DATE"] >= cutoff_date].copy()
+
+        liq_10d = (
+            raw_df[raw_df["DATE"].isin(unique_dates[-min(10, len(unique_dates)):])]
+            .groupby("SYMBOL", as_index=False)["TURNOVER_CR"]
+            .mean()
+            .rename(columns={"TURNOVER_CR": "AVG_10D_TO_CR"})
+        )
+        latest_px = latest_day_df[["SYMBOL", "CLOSE_PRICE", "TURNOVER_CR"]].rename(
+            columns={"CLOSE_PRICE": "Close (₹)", "TURNOVER_CR": "Latest Turn (Cr)"}
+        )
+
+        ipo_merged = (
+            recent_ipos.merge(fund_df, on="SYMBOL", how="left")
+            .merge(liq_10d, on="SYMBOL", how="left")
+            .merge(latest_px, on="SYMBOL", how="left")
+        )
+        ipo_merged["Avg Trade Value (Cr)"] = ipo_merged["AVG_10D_TO_CR"].fillna(ipo_merged["SNAP_TO_CR"])
+        ipo_merged["Sector"] = ipo_merged["SYMBOL"].map(sector_map).fillna("Other / Mid-Smallcap")
+
+        include_missing_mcap = st.checkbox("Include IPOs missing Market Cap data", value=False, key="ipo_inc_mcap")
+        mcap_ok = ipo_merged["MCAP_CR"] >= min_mcap_cr
+        if include_missing_mcap:
+            mcap_ok = mcap_ok | ipo_merged["MCAP_CR"].isna()
+
+        tv_ok = ipo_merged["Avg Trade Value (Cr)"].fillna(0.0) >= min_avg_tv_cr
+        ipo_filt = ipo_merged[mcap_ok & tv_ok].sort_values("LISTING_DATE", ascending=False).copy()
+
+        ipo_disp = pd.DataFrame({
+            "Stock": ipo_filt["SYMBOL"],
+            "Company Name": ipo_filt["Company Name"],
+            "Listing Date": ipo_filt["LISTING_DATE"].dt.strftime("%d-%b-%Y"),
+            "Sector": ipo_filt["Sector"],
+            "Market Cap (Cr)": ipo_filt["MCAP_CR"],
+            "Avg Trade Value (Cr)": ipo_filt["Avg Trade Value (Cr)"],
+            "Close (₹)": ipo_filt["Close (₹)"],
+        })
+
+        st.caption(
+            f"Since **{cutoff_date.strftime('%d-%b-%Y')}** • "
+            f"Matches: **{len(ipo_disp)}** (Mcap ≥ ₹{min_mcap_cr:.0f} Cr, Avg TV ≥ ₹{min_avg_tv_cr:.0f} Cr)"
+        )
+
+        dl_col, cp_col = st.columns([1, 2])
+        with dl_col:
+            st.download_button(
+                label="⬇️ Download IPO CSV",
+                data=ipo_disp.to_csv(index=False).encode("utf-8"),
+                file_name=f"ad_ipo_6m_{latest_date.strftime('%Y%m%d')}.csv",
+                mime="text/csv",
+                key="dl_ipo_csv",
+            )
+        with cp_col:
+            render_copy_nse_symbols_button(
+                ipo_disp["Stock"].tolist(),
+                label="📋 Copy IPO List",
+                key_suffix="ipo_6m_list",
+                preserve_order=True,
+            )
+
+        st.dataframe(
+            ipo_disp.style.format({
+                "Market Cap (Cr)": "₹{:,.0f}",
+                "Avg Trade Value (Cr)": "₹{:.1f}",
+                "Close (₹)": "₹{:.2f}",
+            }, na_rep="—"),
+            use_container_width=True,
+            hide_index=True,
+        )
 
 with tab_52w:
     if df_52w.empty:
