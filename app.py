@@ -702,15 +702,18 @@ with tab_ipo:
     if eq_list_df.empty:
         st.warning("EQUITY_L.csv could not be fetched live and no local `data/EQUITY_L.csv` was found.")
     else:
-        f_col1, f_col2, f_col3 = st.columns(3)
+        f_col1, f_col2, f_col3, f_col4 = st.columns(4)
         with f_col1:
             ipo_days = st.number_input("Listing Lookback (Days)", min_value=30, max_value=365, value=180, step=15, key="ipo_days")
         with f_col2:
             min_mcap_cr = st.number_input("Min Market Cap (₹ Cr)", min_value=0.0, max_value=500000.0, value=500.0, step=50.0, key="ipo_mcap")
         with f_col3:
             min_avg_tv_cr = st.number_input("Min Avg Trade Value (₹ Cr)", min_value=0.0, max_value=1000.0, value=10.0, step=2.0, key="ipo_tv")
+        with f_col4:
+            grace_days = st.number_input("Pending Cap Grace (Days)", min_value=0, max_value=15, value=5, step=1, key="ipo_grace")
 
         cutoff_date = latest_date - timedelta(days=int(ipo_days))
+        grace_cutoff = latest_date - timedelta(days=int(grace_days))
         recent_ipos = eq_list_df[eq_list_df["LISTING_DATE"] >= cutoff_date].copy()
 
         liq_10d = (
@@ -731,10 +734,26 @@ with tab_ipo:
         ipo_merged["Avg Trade Value (Cr)"] = ipo_merged["AVG_10D_TO_CR"].fillna(ipo_merged["SNAP_TO_CR"])
         ipo_merged["Sector"] = ipo_merged["SYMBOL"].map(sector_map).fillna("Other / Mid-Smallcap")
 
+        def _cap_status(row):
+            mcap = row["MCAP_CR"]
+            if pd.isna(mcap):
+                return "Missing"
+            if mcap <= 0:
+                return "Pending / 0 Cr"
+            return "OK"
+
+        ipo_merged["Cap Status"] = ipo_merged.apply(_cap_status, axis=1)
+
         include_missing_mcap = st.checkbox("Include IPOs missing Market Cap data", value=False, key="ipo_inc_mcap")
-        mcap_ok = ipo_merged["MCAP_CR"] >= min_mcap_cr
-        if include_missing_mcap:
-            mcap_ok = mcap_ok | ipo_merged["MCAP_CR"].isna()
+
+        has_known_mcap = ipo_merged["MCAP_CR"].notna() & (ipo_merged["MCAP_CR"] > 0)
+        is_unpopulated_mcap = ipo_merged["MCAP_CR"].isna() | (ipo_merged["MCAP_CR"] <= 0)
+        in_grace_window = ipo_merged["LISTING_DATE"] >= grace_cutoff
+
+        mcap_ok = (
+            (has_known_mcap & (ipo_merged["MCAP_CR"] >= min_mcap_cr))
+            | (is_unpopulated_mcap & (include_missing_mcap | (grace_days > 0 & in_grace_window)))
+        )
 
         tv_ok = ipo_merged["Avg Trade Value (Cr)"].fillna(0.0) >= min_avg_tv_cr
         ipo_filt = ipo_merged[mcap_ok & tv_ok].sort_values("LISTING_DATE", ascending=False).copy()
@@ -744,6 +763,7 @@ with tab_ipo:
             "Company Name": ipo_filt["Company Name"],
             "Listing Date": ipo_filt["LISTING_DATE"].dt.strftime("%d-%b-%Y"),
             "Sector": ipo_filt["Sector"],
+            "Cap Status": ipo_filt["Cap Status"],
             "Market Cap (Cr)": ipo_filt["MCAP_CR"],
             "Avg Trade Value (Cr)": ipo_filt["Avg Trade Value (Cr)"],
             "Close (₹)": ipo_filt["Close (₹)"],
@@ -751,7 +771,8 @@ with tab_ipo:
 
         st.caption(
             f"Since **{cutoff_date.strftime('%d-%b-%Y')}** • "
-            f"Matches: **{len(ipo_disp)}** (Mcap ≥ ₹{min_mcap_cr:.0f} Cr, Avg TV ≥ ₹{min_avg_tv_cr:.0f} Cr)"
+            f"Matches: **{len(ipo_disp)}** (Known Mcap ≥ ₹{min_mcap_cr:.0f} Cr, "
+            f"Pending/Missing grace: {grace_days}d, Avg TV ≥ ₹{min_avg_tv_cr:.0f} Cr)"
         )
 
         dl_col, cp_col = st.columns([1, 2])
