@@ -185,22 +185,33 @@ def fetch_nse_52w_high():
     return pd.DataFrame(), ""
 
 
-def render_copy_nse_symbols_button(symbols: list[str], label: str = "📋 Copy NSE:SYMBOL List", key_suffix: str = ""):
+def render_copy_nse_symbols_button(
+    symbols: list[str],
+    label: str = "📋 Copy NSE:SYMBOL List",
+    key_suffix: str = "",
+    preserve_order: bool = False,
+):
     if not symbols:
         st.caption("No unique symbols to copy.")
         return
 
-    unique_syms = sorted(set(normalize_symbols(pd.Series(symbols)).tolist()))
-    unique_syms = [s for s in unique_syms if s]
+    normed = [s for s in normalize_symbols(pd.Series(symbols)).tolist() if s]
+    if preserve_order:
+        unique_syms = list(dict.fromkeys(normed))
+    else:
+        unique_syms = sorted(set(normed))
+
     formatted = ", ".join(f"NSE:{s}" for s in unique_syms)
     safe_js_text = formatted.replace("\\", "\\\\").replace("`", "\\`").replace("$", "\\$")
-    btn_id = f"copyBtn_{key_suffix}" if key_suffix else "copyBtn"
-    status_id = f"copyStatus_{key_suffix}" if key_suffix else "copyStatus"
+    safe_suffix = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in key_suffix)
+    btn_id = f"copyBtn_{safe_suffix}" if safe_suffix else "copyBtn"
+    status_id = f"copyStatus_{safe_suffix}" if safe_suffix else "copyStatus"
+    fn_name = f"copySyms_{safe_suffix or 'default'}"
 
     components.html(
         f"""
         <div style="display:flex; align-items:center; gap:10px; margin:6px 0 10px 0; flex-wrap:wrap;">
-            <button id="{btn_id}" onclick="copySyms_{key_suffix or 'default'}()" style="
+            <button id="{btn_id}" onclick="{fn_name}()" style="
                 background:#1f6feb; color:#fff; border:none; border-radius:8px;
                 padding:8px 14px; font-size:13px; font-weight:600; cursor:pointer;">
                 {label} ({len(unique_syms)})
@@ -208,18 +219,18 @@ def render_copy_nse_symbols_button(symbols: list[str], label: str = "📋 Copy N
             <span id="{status_id}" style="font-size:12px; color:#4caf50;"></span>
         </div>
         <script>
-        function copySyms_{key_suffix or 'default'}() {{
+        function {fn_name}() {{
             const txt = `{safe_js_text}`;
             const status = document.getElementById("{status_id}");
             if (navigator.clipboard && navigator.clipboard.writeText) {{
                 navigator.clipboard.writeText(txt).then(() => {{
                     status.textContent = "Copied!";
-                }}).catch(() => fallbackCopy_{key_suffix or 'default'}(txt, status));
+                }}).catch(() => fallbackCopy_{safe_suffix or 'default'}(txt, status));
             }} else {{
-                fallbackCopy_{key_suffix or 'default'}(txt, status);
+                fallbackCopy_{safe_suffix or 'default'}(txt, status);
             }}
         }}
-        function fallbackCopy_{key_suffix or 'default'}(txt, status) {{
+        function fallbackCopy_{safe_suffix or 'default'}(txt, status) {{
             const ta = document.createElement("textarea");
             ta.value = txt;
             document.body.appendChild(ta);
@@ -536,88 +547,99 @@ with tab_rs:
         )
 
         st.divider()
-        st.subheader("🎯 RS ≥ 80 Stocks in Top 7 Sectors (1W & 1M)")
+        st.subheader("🎯 RS ≥ 80 Stocks in Top 7 Sectors (1W First, Then 1M)")
 
         if stocks_1w.empty or stocks_1m.empty:
             st.info("No RS ≥ 80 stocks available for the Top-7 sector filter.")
         else:
             top7_1w_sectors = rs_1w.head(7)["Sector"].tolist()
             top7_1m_sectors = rs_1m.head(7)["Sector"].tolist()
+            rank_1w_map = dict(zip(rs_1w["Sector"], rs_1w["Rank"]))
+            rank_1m_map = dict(zip(rs_1m["Sector"], rs_1m["Rank"]))
 
-            s1w = stocks_1w[stocks_1w["Sector"].isin(top7_1w_sectors)][
-                ["SYMBOL", "Sector", "Stock_RS_Pct", "Ret_%", "AVG_10D_TO_CR", "P_END"]
-            ].rename(columns={
-                "Stock_RS_Pct": "1W_RS",
-                "Ret_%": "1W_Ret_%",
-                "P_END": "CLOSE_PRICE",
-            })
+            s1w_map = {
+                sym: row
+                for sym, row in stocks_1w.sort_values("Stock_RS_Pct", ascending=False).groupby("SYMBOL", sort=False).head(1).set_index("SYMBOL").iterrows()
+            }
+            s1m_map = {
+                sym: row
+                for sym, row in stocks_1m.sort_values("Stock_RS_Pct", ascending=False).groupby("SYMBOL", sort=False).head(1).set_index("SYMBOL").iterrows()
+            }
 
-            s1m = stocks_1m[stocks_1m["Sector"].isin(top7_1m_sectors)][
-                ["SYMBOL", "Sector", "Stock_RS_Pct", "Ret_%", "AVG_10D_TO_CR", "P_END"]
-            ].rename(columns={
-                "Stock_RS_Pct": "1M_RS",
-                "Ret_%": "1M_Ret_%",
-                "P_END": "CLOSE_PRICE",
-            })
+            sector_groups = []
+            seen_sectors = set()
+            for sec in top7_1w_sectors:
+                if sec not in seen_sectors:
+                    seen_sectors.add(sec)
+                    tag = "1W + 1M" if sec in top7_1m_sectors else "1W Top 7"
+                    sector_groups.append(("1W", sec, tag))
+            for sec in top7_1m_sectors:
+                if sec not in seen_sectors:
+                    seen_sectors.add(sec)
+                    sector_groups.append(("1M", sec, "1M Top 7"))
 
-            combined_top7 = pd.merge(
-                s1w,
-                s1m,
-                on="SYMBOL",
-                how="outer",
-                suffixes=("_1W", "_1M"),
-            )
-            combined_top7["Sector"] = combined_top7["Sector_1W"].fillna(combined_top7["Sector_1M"])
-            combined_top7["Close (₹)"] = combined_top7["CLOSE_PRICE_1W"].fillna(combined_top7["CLOSE_PRICE_1M"])
-            combined_top7["10D Avg TO (Cr)"] = combined_top7["AVG_10D_TO_CR_1W"].fillna(combined_top7["AVG_10D_TO_CR_1M"])
-            combined_top7["In_Top7"] = combined_top7.apply(
-                lambda r: "1W + 1M" if pd.notna(r["1W_RS"]) and pd.notna(r["1M_RS"]) else ("1W Top 7" if pd.notna(r["1W_RS"]) else "1M Top 7"),
-                axis=1,
-            )
-
-            pool_mode = st.radio(
-                "Stock pool",
-                ["Combined Top-7 (1W ∪ 1M)", "1W Top-7 Only", "1M Top-7 Only"],
-                horizontal=True,
-                key="rs_top7_pool",
-            )
-            if pool_mode == "1W Top-7 Only":
-                view_stocks = combined_top7[combined_top7["1W_RS"].notna()].copy()
-            elif pool_mode == "1M Top-7 Only":
-                view_stocks = combined_top7[combined_top7["1M_RS"].notna()].copy()
-            else:
-                view_stocks = combined_top7.copy()
-
-            sec_filter_opts = ["All Sectors"] + sorted(view_stocks["Sector"].dropna().unique().tolist())
-            sel_top7_sec = st.selectbox("Filter Top-7 Stocks by Sector", sec_filter_opts, key="rs_top7_sec")
-            if sel_top7_sec != "All Sectors":
-                view_stocks = view_stocks[view_stocks["Sector"] == sel_top7_sec]
+            ordered_symbols = []
+            group_rows = {}
+            for grp, sec, tag in sector_groups:
+                src_stocks = stocks_1w[stocks_1w["Sector"] == sec] if grp == "1W" else stocks_1m[stocks_1m["Sector"] == sec]
+                syms = src_stocks.sort_values("Stock_RS_Pct", ascending=False)["SYMBOL"].unique().tolist()
+                rows = []
+                for sym in syms:
+                    r1w = s1w_map.get(sym)
+                    r1m = s1m_map.get(sym)
+                    close_val = r1w["P_END"] if r1w is not None else (r1m["P_END"] if r1m is not None else None)
+                    to_val = r1w["AVG_10D_TO_CR"] if r1w is not None else (r1m["AVG_10D_TO_CR"] if r1m is not None else None)
+                    rows.append({
+                        "Stock": sym,
+                        "1W_RS": float(r1w["Stock_RS_Pct"]) if r1w is not None else None,
+                        "1M_RS": float(r1m["Stock_RS_Pct"]) if r1m is not None else None,
+                        "1W_Ret_%": float(r1w["Ret_%"]) if r1w is not None else None,
+                        "1M_Ret_%": float(r1m["Ret_%"]) if r1m is not None else None,
+                        "10D Avg TO (Cr)": float(to_val) if to_val is not None else None,
+                        "Close (₹)": float(close_val) if close_val is not None else None,
+                    })
+                    ordered_symbols.append(sym)
+                group_rows[(grp, sec)] = (tag, pd.DataFrame(rows))
 
             st.caption(
-                f"Top 7 1W sectors: `{', '.join(top7_1w_sectors)}` • "
-                f"Top 7 1M sectors: `{', '.join(top7_1m_sectors)}` • "
-                f"Unique RS ≥ 80 stocks: **{view_stocks['SYMBOL'].nunique()}**"
+                f"1W Top 7 (shown first): `{', '.join(top7_1w_sectors)}` • "
+                f"1M Top 7 (shown after): `{', '.join(top7_1m_sectors)}`"
             )
-            render_copy_nse_symbols_button(view_stocks["SYMBOL"].dropna().tolist(), label="📋 Copy Top-7 RS≥80 List", key_suffix="rs_top7")
-
-            disp_rs_stocks = view_stocks.sort_values(
-                ["1W_RS", "1M_RS"], ascending=[False, False], na_position="last"
-            )[
-                ["SYMBOL", "Sector", "In_Top7", "1W_RS", "1M_RS", "1W_Ret_%", "1M_Ret_%", "10D Avg TO (Cr)", "Close (₹)"]
-            ].rename(columns={"SYMBOL": "Stock"})
-
-            st.dataframe(
-                disp_rs_stocks.style.format({
-                    "1W_RS": "{:.1f}",
-                    "1M_RS": "{:.1f}",
-                    "1W_Ret_%": "{:.2f}%",
-                    "1M_Ret_%": "{:.2f}%",
-                    "10D Avg TO (Cr)": "₹{:.1f}",
-                    "Close (₹)": "₹{:.2f}",
-                }, na_rep="—"),
-                use_container_width=True,
-                hide_index=True,
+            render_copy_nse_symbols_button(
+                ordered_symbols,
+                label="📋 Copy Sector-Ordered RS≥80 List",
+                key_suffix="rs_top7_sectorwise",
+                preserve_order=True,
             )
+
+            for grp_label, section_title in [("1W", "⚡ 1-Week Top 7 Sectors"), ("1M", "📅 1-Month Top 7 Sectors (Excl. Overlap Above)")]:
+                items = [(sec, tag, df_sec) for (g, sec), (tag, df_sec) in group_rows.items() if g == grp_label]
+                if not items:
+                    continue
+                st.markdown(f"### {section_title}")
+                for idx, (sec, tag, df_sec) in enumerate(items):
+                    rk_txt = f"1W #{rank_1w_map[sec]}" if grp_label == "1W" else f"1M #{rank_1m_map[sec]}"
+                    if sec in rank_1w_map and sec in rank_1m_map and grp_label == "1W":
+                        rk_txt += f" / 1M #{rank_1m_map[sec]}"
+                    with st.expander(f"{rk_txt} — {sec} ({len(df_sec)} stocks • {tag})", expanded=(grp_label == "1W" and idx == 0)):
+                        render_copy_nse_symbols_button(
+                            df_sec["Stock"].tolist(),
+                            label=f"📋 Copy {sec}",
+                            key_suffix=f"rs_sec_{grp_label}_{sec}",
+                            preserve_order=True,
+                        )
+                        st.dataframe(
+                            df_sec.style.format({
+                                "1W_RS": "{:.1f}",
+                                "1M_RS": "{:.1f}",
+                                "1W_Ret_%": "{:.2f}%",
+                                "1M_Ret_%": "{:.2f}%",
+                                "10D Avg TO (Cr)": "₹{:.1f}",
+                                "Close (₹)": "₹{:.2f}",
+                            }, na_rep="—"),
+                            use_container_width=True,
+                            hide_index=True,
+                        )
 
 with tab_52w:
     if df_52w.empty:
