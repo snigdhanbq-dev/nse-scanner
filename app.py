@@ -235,15 +235,16 @@ def render_copy_nse_symbols_button(symbols: list[str], label: str = "📋 Copy N
         st.code(formatted, language=None)
 
 
-def compute_stock_rs_sector_ranking(
+def compute_stock_rs_window(
     df: pd.DataFrame,
     dates: list,
     window_days: int,
     min_stocks: int = 1,
     min_10d_turnover_cr: float = 20.0,
-) -> pd.DataFrame:
+    rs_threshold: float = 80.0,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
     if len(dates) <= window_days:
-        return pd.DataFrame()
+        return pd.DataFrame(), pd.DataFrame()
 
     end_date = dates[-1]
     start_date = dates[-(window_days + 1)]
@@ -274,28 +275,27 @@ def compute_stock_rs_sector_ranking(
     if min_10d_turnover_cr > 0:
         stocks = stocks[stocks["AVG_10D_TO_CR"] >= min_10d_turnover_cr].copy()
     if stocks.empty:
-        return pd.DataFrame()
+        return pd.DataFrame(), pd.DataFrame()
 
     # Stock-first internal percentile RS (0-100, no external index benchmark)
     stocks["Ret_%"] = ((stocks["P_END"] - stocks["P_START"]) / stocks["P_START"]) * 100.0
     stocks["Stock_RS_Pct"] = stocks["Ret_%"].rank(pct=True) * 100.0
 
-    # Keep only stocks at or above 80 RS, then rank sectors by count of qualifying stocks
-    rs80 = stocks[stocks["Stock_RS_Pct"] >= 80.0].copy()
-    if rs80.empty:
-        return pd.DataFrame()
+    rs_stocks = stocks[stocks["Stock_RS_Pct"] >= rs_threshold].copy()
+    if rs_stocks.empty:
+        return pd.DataFrame(), pd.DataFrame()
 
     sec = (
-        rs80.groupby("Sector", as_index=False)
+        rs_stocks.groupby("Sector", as_index=False)
         .agg(RS80_Count=("SYMBOL", "nunique"))
     )
     sec = sec[sec["RS80_Count"] >= min_stocks].copy()
     if sec.empty:
-        return pd.DataFrame()
+        return pd.DataFrame(), pd.DataFrame()
 
     sec = sec.sort_values(["RS80_Count", "Sector"], ascending=[False, True]).reset_index(drop=True)
     sec["Rank"] = sec.index + 1
-    return sec
+    return sec, rs_stocks
 
 
 if st.button("🔄 Refresh Data Now"):
@@ -418,11 +418,10 @@ def render_momentum_table(trading_days_count, key_prefix, enable_copy_unique=Fal
     )
 
 
-tab_1w, tab_1m, tab_rs, tab_weekly_sec, tab_52w, tab_breadth = st.tabs([
+tab_1w, tab_1m, tab_rs, tab_52w, tab_breadth = st.tabs([
     "⚡ 1 Week (15%+)",
     "📅 1 Month (15%+)",
     "📈 RS Sector Rank",
-    "📆 Weekly Sectors (2M)",
     "🏔️ Near 52W High",
     "📊 1M Breadth"
 ])
@@ -440,8 +439,8 @@ with tab_rs:
         "Ranked by count of qualifying stocks per sector."
     )
 
-    rs_1w = compute_stock_rs_sector_ranking(raw_df, unique_dates, 5, min_stocks=1, min_10d_turnover_cr=20.0)
-    rs_1m = compute_stock_rs_sector_ranking(raw_df, unique_dates, 22, min_stocks=1, min_10d_turnover_cr=20.0)
+    rs_1w, stocks_1w = compute_stock_rs_window(raw_df, unique_dates, 5, min_stocks=1, min_10d_turnover_cr=20.0, rs_threshold=80.0)
+    rs_1m, stocks_1m = compute_stock_rs_window(raw_df, unique_dates, 22, min_stocks=1, min_10d_turnover_cr=20.0, rs_threshold=80.0)
 
     if rs_1w.empty or rs_1m.empty:
         st.info("Not enough stocks with RS ≥ 80 and ₹20 Cr 10D avg turnover.")
@@ -471,118 +470,79 @@ with tab_rs:
             hide_index=True,
         )
 
-with tab_weekly_sec:
-    st.subheader("📆 Weekly Top Sectors (Past 2 Months)")
-    cutoff_date = latest_date - timedelta(days=63)
-    w_df = raw_df[
-        (raw_df["DATE"] >= cutoff_date) &
-        (raw_df["Gain_%"] >= min_gain_pct) &
-        (raw_df["Avg_Val_Cr"] > min_turnover_cr)
-    ].copy()
+        st.divider()
+        st.subheader("🎯 RS ≥ 80 Stocks in Top 7 Sectors (1W & 1M)")
 
-    if w_df.empty:
-        st.info("No momentum triggers found in the past 2 months with current filters.")
-    else:
-        w_df["Week_Start"] = w_df["DATE"].dt.to_period("W-SUN").apply(lambda p: p.start_time)
-        w_df["Week_Label"] = w_df["Week_Start"].dt.strftime("%d-%b-%Y")
+        top7_1w_sectors = rs_1w.head(7)["Sector"].tolist()
+        top7_1m_sectors = rs_1m.head(7)["Sector"].tolist()
+        top7_union_sectors = sorted(set(top7_1w_sectors) | set(top7_1m_sectors))
 
-        week_order = (
-            w_df[["Week_Start", "Week_Label"]]
-            .drop_duplicates()
-            .sort_values("Week_Start", ascending=False)
+        s1w = stocks_1w[stocks_1w["Sector"].isin(top7_1w_sectors)][
+            ["SYMBOL", "Sector", "Stock_RS_Pct", "Ret_%", "AVG_10D_TO_CR", "CLOSE_PRICE"]
+        ].rename(columns={"Stock_RS_Pct": "1W_RS", "Ret_%": "1W_Ret_%"})
+
+        s1m = stocks_1m[stocks_1m["Sector"].isin(top7_1m_sectors)][
+            ["SYMBOL", "Sector", "Stock_RS_Pct", "Ret_%", "AVG_10D_TO_CR", "CLOSE_PRICE"]
+        ].rename(columns={"Stock_RS_Pct": "1M_RS", "Ret_%": "1M_Ret_%"})
+
+        combined_top7 = pd.merge(
+            s1w,
+            s1m,
+            on="SYMBOL",
+            how="outer",
+            suffixes=("_1W", "_1M"),
         )
-        week_labels = week_order["Week_Label"].tolist()
-
-        ctrl1, ctrl2 = st.columns([2, 1])
-        with ctrl1:
-            selected_week = st.selectbox("Select Week", ["All Weeks (Trending)"] + week_labels, key="wk_sel")
-        with ctrl2:
-            min_wk_stocks = st.number_input("Min Stocks", min_value=1, max_value=20, value=1, step=1, key="wk_min_stocks")
-
-        grouped = (
-            w_df.groupby(["Week_Start", "Week_Label", "Sector"])
-            .agg(
-                Unique_Stocks=("SYMBOL", "nunique"),
-                Stocks_List=("SYMBOL", lambda s: ", ".join(sorted(set(s)))),
-            )
-            .reset_index()
+        combined_top7["Sector"] = combined_top7["Sector_1W"].fillna(combined_top7["Sector_1M"])
+        combined_top7["Close (₹)"] = combined_top7["CLOSE_PRICE_1W"].fillna(combined_top7["CLOSE_PRICE_1M"])
+        combined_top7["10D Avg TO (Cr)"] = combined_top7["AVG_10D_TO_CR_1W"].fillna(combined_top7["AVG_10D_TO_CR_1M"])
+        combined_top7["In_Top7"] = combined_top7.apply(
+            lambda r: "1W + 1M" if pd.notna(r["1W_RS"]) and pd.notna(r["1M_RS"]) else ("1W Top 7" if pd.notna(r["1W_RS"]) else "1M Top 7"),
+            axis=1,
         )
-        grouped = grouped[grouped["Unique_Stocks"] >= min_wk_stocks].copy()
 
-        rank_records = []
-        for idx, wk in enumerate(week_labels):
-            sub = grouped[grouped["Week_Label"] == wk].sort_values(
-                ["Unique_Stocks", "Sector"], ascending=[False, True]
-            ).reset_index(drop=True)
-            for pos, row in sub.iterrows():
-                rank_records.append({
-                    "Week_Label": wk,
-                    "Week_Idx": idx,
-                    "Sector": row["Sector"],
-                    "Rank": pos + 1,
-                    "Unique_Stocks": int(row["Unique_Stocks"]),
-                    "Stocks_List": row["Stocks_List"],
-                })
-        ranked_df = pd.DataFrame(rank_records)
-
-        if ranked_df.empty:
-            st.info("No sectors meet the minimum stock count for this filter.")
+        pool_mode = st.radio(
+            "Stock pool",
+            ["Combined Top-7 (1W ∪ 1M)", "1W Top-7 Only", "1M Top-7 Only"],
+            horizontal=True,
+            key="rs_top7_pool",
+        )
+        if pool_mode == "1W Top-7 Only":
+            view_stocks = combined_top7[combined_top7["1W_RS"].notna()].copy()
+        elif pool_mode == "1M Top-7 Only":
+            view_stocks = combined_top7[combined_top7["1M_RS"].notna()].copy()
         else:
-            top3_counts = ranked_df[ranked_df["Rank"] <= 3].groupby("Sector").size().to_dict()
-            prev_rank_map = {}
-            if len(week_labels) >= 2:
-                prev_wk = week_labels[1]
-                prev_rank_map = (
-                    ranked_df[ranked_df["Week_Label"] == prev_wk]
-                    .set_index("Sector")["Rank"]
-                    .to_dict()
-                )
+            view_stocks = combined_top7.copy()
 
-            if selected_week == "All Weeks (Trending)":
-                summary_rows = []
-                for sec, grp in ranked_df.groupby("Sector"):
-                    latest_row = grp.sort_values("Week_Idx").iloc[0]
-                    weeks_active = grp["Week_Label"].nunique()
-                    total_stock_hits = int(grp["Unique_Stocks"].sum())
-                    top3_wk = int(top3_counts.get(sec, 0))
-                    prev_rk = prev_rank_map.get(sec)
-                    delta_txt = (
-                        f"↑{prev_rk - int(latest_row['Rank'])}"
-                        if prev_rk is not None and prev_rk > int(latest_row["Rank"])
-                        else (f"↓{int(latest_row['Rank']) - prev_rk}" if prev_rk is not None and prev_rk < int(latest_row["Rank"]) else "—")
-                    )
-                    summary_rows.append({
-                        "Sector": sec,
-                        "Latest Wk #": int(latest_row["Rank"]),
-                        "vs Prev Wk": delta_txt,
-                        "Top-3 Wks": top3_wk,
-                        "Active Wks": weeks_active,
-                        "2M Stock-Wks": total_stock_hits,
-                    })
-                trend_df = pd.DataFrame(summary_rows).sort_values(
-                    ["Top-3 Wks", "2M Stock-Wks", "Latest Wk #"],
-                    ascending=[False, False, True],
-                )
-                st.bar_chart(trend_df.set_index("Sector")["2M Stock-Wks"].head(12))
-                st.dataframe(trend_df, use_container_width=True, hide_index=True)
+        sec_filter_opts = ["All Sectors"] + sorted(view_stocks["Sector"].dropna().unique().tolist())
+        sel_top7_sec = st.selectbox("Filter Top-7 Stocks by Sector", sec_filter_opts, key="rs_top7_sec")
+        if sel_top7_sec != "All Sectors":
+            view_stocks = view_stocks[view_stocks["Sector"] == sel_top7_sec]
 
-                for wk in week_labels[:4]:
-                    wk_sub = ranked_df[ranked_df["Week_Label"] == wk].head(5)
-                    with st.expander(f"Week of {wk} — Top 5 Sectors", expanded=(wk == week_labels[0])):
-                        for _, r in wk_sub.iterrows():
-                            st.markdown(f"**#{int(r['Rank'])} {r['Sector']}** ({int(r['Unique_Stocks'])} stocks): `{r['Stocks_List']}`")
-            else:
-                wk_sub = ranked_df[ranked_df["Week_Label"] == selected_week].sort_values("Rank")
-                st.bar_chart(wk_sub.set_index("Sector")["Unique_Stocks"].head(12))
-                st.dataframe(
-                    wk_sub[["Rank", "Sector", "Unique_Stocks", "Stocks_List"]].rename(columns={
-                        "Rank": "#",
-                        "Unique_Stocks": "Unique Stocks",
-                        "Stocks_List": "Qualifying Tickers",
-                    }),
-                    use_container_width=True,
-                    hide_index=True,
-                )
+        st.caption(
+            f"Top 7 1W sectors: `{', '.join(top7_1w_sectors)}` • "
+            f"Top 7 1M sectors: `{', '.join(top7_1m_sectors)}` • "
+            f"Unique RS ≥ 80 stocks: **{view_stocks['SYMBOL'].nunique()}**"
+        )
+        render_copy_nse_symbols_button(view_stocks["SYMBOL"].dropna().tolist(), label="📋 Copy Top-7 RS≥80 List")
+
+        disp_rs_stocks = view_stocks.sort_values(
+            ["1W_RS", "1M_RS"], ascending=[False, False], na_position="last"
+        )[
+            ["SYMBOL", "Sector", "In_Top7", "1W_RS", "1M_RS", "1W_Ret_%", "1M_Ret_%", "10D Avg TO (Cr)", "Close (₹)"]
+        ].rename(columns={"SYMBOL": "Stock"})
+
+        st.dataframe(
+            disp_rs_stocks.style.format({
+                "1W_RS": "{:.1f}",
+                "1M_RS": "{:.1f}",
+                "1W_Ret_%": "{:.2f}%",
+                "1M_Ret_%": "{:.2f}%",
+                "10D Avg TO (Cr)": "₹{:.1f}",
+                "Close (₹)": "₹{:.2f}",
+            }, na_rep="—"),
+            use_container_width=True,
+            hide_index=True,
+        )
 
 with tab_52w:
     if df_52w.empty:
