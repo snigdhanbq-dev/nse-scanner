@@ -9,23 +9,25 @@ import streamlit.components.v1 as components
 from scripts.sector_source import load_sector_metadata, normalize_symbols
 
 st.set_page_config(
-    page_title="NSE Pro Momentum & Breadth",
+    page_title="AD — NSE Momentum & Breadth",
     page_icon="📈",
     layout="wide",
     initial_sidebar_state="collapsed",
 )
 
-st.title("📈 NSE Momentum, Breadth & 52W High")
+st.title("📈 AD — NSE Momentum, Breadth & 52W High")
 
 with st.expander("⚙️ Customize Filter Settings", expanded=False):
     col1, col2 = st.columns(2)
     with col1:
         min_gain_pct = st.number_input("Min Momentum Gain (%)", min_value=1.0, max_value=100.0, value=15.0, step=1.0)
         lookback_days = st.number_input("Momentum Window (Trading Days)", min_value=2, max_value=30, value=5, step=1)
+        up6_min_pct = st.number_input("Daily Move Threshold (%)", min_value=1.0, max_value=25.0, value=6.0, step=0.5)
     with col2:
         min_turnover_cr = st.number_input("Min Avg Traded Value (₹ Cr)", min_value=1.0, max_value=1000.0, value=50.0, step=5.0)
         near_52w_pct = st.number_input("Within % of 52-Week High", min_value=0.5, max_value=25.0, value=5.0, step=0.5)
         min_52w_turnover_cr = st.number_input("Min Turnover for 52W High (₹ Cr)", min_value=0.0, max_value=500.0, value=10.0, step=5.0)
+        up6_min_to_cr = st.number_input("Min Daily Trade Value for 6%+ List (₹ Cr)", min_value=1.0, max_value=1000.0, value=50.0, step=5.0)
 
 SLASH = chr(47)
 NSE_HOME = "https:" + SLASH * 2 + "www." + "nse" + "india.com"
@@ -138,9 +140,10 @@ def fetch_nse_bhavcopy_history(calendar_days=90):
                 temp_df["DATE"] = pd.to_datetime(dt.strftime("%Y-%m-%d"))
                 temp_df["CLOSE_PRICE"] = pd.to_numeric(temp_df["CLOSE_PRICE"], errors="coerce")
                 temp_df["PREV_CLOSE"] = pd.to_numeric(temp_df["PREV_CLOSE"], errors="coerce")
+                temp_df["LOW_PRICE"] = pd.to_numeric(temp_df["LOW_PRICE"], errors="coerce")
                 temp_df["TURNOVER_CR"] = pd.to_numeric(temp_df["TURNOVER_LACS"], errors="coerce") / 100.0
 
-                all_dfs.append(temp_df[["SYMBOL", "DATE", "CLOSE_PRICE", "PREV_CLOSE", "TURNOVER_CR"]])
+                all_dfs.append(temp_df[["SYMBOL", "DATE", "CLOSE_PRICE", "PREV_CLOSE", "LOW_PRICE", "TURNOVER_CR"]])
         except Exception:
             continue
 
@@ -182,7 +185,7 @@ def fetch_nse_52w_high():
     return pd.DataFrame(), ""
 
 
-def render_copy_nse_symbols_button(symbols: list[str], label: str = "📋 Copy NSE:SYMBOL List"):
+def render_copy_nse_symbols_button(symbols: list[str], label: str = "📋 Copy NSE:SYMBOL List", key_suffix: str = ""):
     if not symbols:
         st.caption("No unique symbols to copy.")
         return
@@ -191,30 +194,32 @@ def render_copy_nse_symbols_button(symbols: list[str], label: str = "📋 Copy N
     unique_syms = [s for s in unique_syms if s]
     formatted = ", ".join(f"NSE:{s}" for s in unique_syms)
     safe_js_text = formatted.replace("\\", "\\\\").replace("`", "\\`").replace("$", "\\$")
+    btn_id = f"copyBtn_{key_suffix}" if key_suffix else "copyBtn"
+    status_id = f"copyStatus_{key_suffix}" if key_suffix else "copyStatus"
 
     components.html(
         f"""
         <div style="display:flex; align-items:center; gap:10px; margin:6px 0 10px 0; flex-wrap:wrap;">
-            <button id="copyBtn" onclick="copySyms()" style="
+            <button id="{btn_id}" onclick="copySyms_{key_suffix or 'default'}()" style="
                 background:#1f6feb; color:#fff; border:none; border-radius:8px;
                 padding:8px 14px; font-size:13px; font-weight:600; cursor:pointer;">
                 {label} ({len(unique_syms)})
             </button>
-            <span id="copyStatus" style="font-size:12px; color:#4caf50;"></span>
+            <span id="{status_id}" style="font-size:12px; color:#4caf50;"></span>
         </div>
         <script>
-        function copySyms() {{
+        function copySyms_{key_suffix or 'default'}() {{
             const txt = `{safe_js_text}`;
-            const status = document.getElementById("copyStatus");
+            const status = document.getElementById("{status_id}");
             if (navigator.clipboard && navigator.clipboard.writeText) {{
                 navigator.clipboard.writeText(txt).then(() => {{
                     status.textContent = "Copied!";
-                }}).catch(() => fallbackCopy(txt, status));
+                }}).catch(() => fallbackCopy_{key_suffix or 'default'}(txt, status));
             }} else {{
-                fallbackCopy(txt, status);
+                fallbackCopy_{key_suffix or 'default'}(txt, status);
             }}
         }}
-        function fallbackCopy(txt, status) {{
+        function fallbackCopy_{key_suffix or 'default'}(txt, status) {{
             const ta = document.createElement("textarea");
             ta.value = txt;
             document.body.appendChild(ta);
@@ -277,7 +282,6 @@ def compute_stock_rs_window(
     if stocks.empty:
         return pd.DataFrame(), pd.DataFrame()
 
-    # Stock-first internal percentile RS (0-100, no external index benchmark)
     stocks["Ret_%"] = ((stocks["P_END"] - stocks["P_START"]) / stocks["P_START"]) * 100.0
     stocks["Stock_RS_Pct"] = stocks["Ret_%"].rank(pct=True) * 100.0
 
@@ -394,7 +398,7 @@ def render_momentum_table(trading_days_count, key_prefix, enable_copy_unique=Fal
         hits = hits[hits["Sector"] == sel_sec]
 
     if enable_copy_unique:
-        render_copy_nse_symbols_button(hits["SYMBOL"].tolist())
+        render_copy_nse_symbols_button(hits["SYMBOL"].tolist(), key_suffix=key_prefix)
 
     sec_counts = hits.groupby("Sector")["SYMBOL"].nunique().sort_values(ascending=False)
     st.markdown("**Top Sectors:** " + " | ".join([f"`{s} ({c})`" for s, c in sec_counts.head(6).items()]))
@@ -418,9 +422,10 @@ def render_momentum_table(trading_days_count, key_prefix, enable_copy_unique=Fal
     )
 
 
-tab_1w, tab_1m, tab_rs, tab_52w, tab_breadth = st.tabs([
+tab_1w, tab_1m, tab_up6, tab_rs, tab_52w, tab_breadth = st.tabs([
     "⚡ 1 Week (15%+)",
     "📅 1 Month (15%+)",
+    "🚀 Up ≥6% (5D)",
     "📈 RS Sector Rank",
     "🏔️ Near 52W High",
     "📊 1M Breadth"
@@ -431,6 +436,74 @@ with tab_1w:
 
 with tab_1m:
     render_momentum_table(22, "1m", enable_copy_unique=True)
+
+with tab_up6:
+    st.subheader(f"🚀 Up ≥ {up6_min_pct:.1f}% from Prev Close or Day Low (Past 5 Days)")
+    st.caption(
+        f"Filter: Daily trade value ≥ ₹{up6_min_to_cr:.0f} Cr • "
+        f"Close ≥ +{up6_min_pct:.1f}% from **Prev Close** OR **Day Low**."
+    )
+
+    last_5_dates = sorted(unique_dates[-5:], reverse=True)
+    u6_df = raw_df[raw_df["DATE"].isin(last_5_dates)].copy()
+
+    u6_df["From_Prev_%"] = ((u6_df["CLOSE_PRICE"] - u6_df["PREV_CLOSE"]) / u6_df["PREV_CLOSE"]) * 100.0
+    u6_df["From_Low_%"] = ((u6_df["CLOSE_PRICE"] - u6_df["LOW_PRICE"]) / u6_df["LOW_PRICE"]) * 100.0
+
+    u6_hits = u6_df[
+        (u6_df["PREV_CLOSE"] > 0)
+        & (u6_df["LOW_PRICE"] > 0)
+        & (u6_df["TURNOVER_CR"] >= up6_min_to_cr)
+        & ((u6_df["From_Prev_%"] >= up6_min_pct) | (u6_df["From_Low_%"] >= up6_min_pct))
+    ].copy()
+
+    if u6_hits.empty:
+        st.info("No stocks matched the criteria in the past 5 trading days.")
+    else:
+        u6_sectors = ["All Sectors"] + sorted(u6_hits["Sector"].unique().tolist())
+        sel_u6_sec = st.selectbox("Filter by Sector", u6_sectors, key="sec_up6")
+        if sel_u6_sec != "All Sectors":
+            u6_hits = u6_hits[u6_hits["Sector"] == sel_u6_sec]
+
+        for idx, d in enumerate(last_5_dates):
+            day_df = u6_hits[u6_hits["DATE"] == d].sort_values(
+                ["From_Prev_%", "From_Low_%"], ascending=[False, False]
+            )
+            date_lbl = d.strftime("%d-%b-%Y")
+            safe_key = f"up6_{d.strftime('%Y%m%d')}"
+
+            with st.expander(f"📅 {date_lbl} — {len(day_df)} stocks", expanded=(idx == 0)):
+                if day_df.empty:
+                    st.caption("No qualifying stocks on this day.")
+                else:
+                    render_copy_nse_symbols_button(
+                        day_df["SYMBOL"].tolist(),
+                        label=f"📋 Copy {date_lbl} List",
+                        key_suffix=safe_key,
+                    )
+                    disp_u6 = day_df[
+                        ["SYMBOL", "Sector", "From_Prev_%", "From_Low_%", "TURNOVER_CR", "LOW_PRICE", "PREV_CLOSE", "CLOSE_PRICE"]
+                    ].rename(columns={
+                        "SYMBOL": "Stock",
+                        "From_Prev_%": "From Prev %",
+                        "From_Low_%": "From Low %",
+                        "TURNOVER_CR": "Turn (Cr)",
+                        "LOW_PRICE": "Day Low (₹)",
+                        "PREV_CLOSE": "Prev Close (₹)",
+                        "CLOSE_PRICE": "Close (₹)",
+                    })
+                    st.dataframe(
+                        disp_u6.style.format({
+                            "From Prev %": "{:.2f}%",
+                            "From Low %": "{:.2f}%",
+                            "Turn (Cr)": "₹{:.1f}",
+                            "Day Low (₹)": "₹{:.2f}",
+                            "Prev Close (₹)": "₹{:.2f}",
+                            "Close (₹)": "₹{:.2f}",
+                        }),
+                        use_container_width=True,
+                        hide_index=True,
+                    )
 
 with tab_rs:
     st.subheader("📈 1-Week & 1-Month RS ≥ 80 Sector Ranking")
@@ -525,7 +598,7 @@ with tab_rs:
                 f"Top 7 1M sectors: `{', '.join(top7_1m_sectors)}` • "
                 f"Unique RS ≥ 80 stocks: **{view_stocks['SYMBOL'].nunique()}**"
             )
-            render_copy_nse_symbols_button(view_stocks["SYMBOL"].dropna().tolist(), label="📋 Copy Top-7 RS≥80 List")
+            render_copy_nse_symbols_button(view_stocks["SYMBOL"].dropna().tolist(), label="📋 Copy Top-7 RS≥80 List", key_suffix="rs_top7")
 
             disp_rs_stocks = view_stocks.sort_values(
                 ["1W_RS", "1M_RS"], ascending=[False, False], na_position="last"
