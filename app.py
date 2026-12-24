@@ -473,76 +473,86 @@ with tab_rs:
         st.divider()
         st.subheader("🎯 RS ≥ 80 Stocks in Top 7 Sectors (1W & 1M)")
 
-        top7_1w_sectors = rs_1w.head(7)["Sector"].tolist()
-        top7_1m_sectors = rs_1m.head(7)["Sector"].tolist()
-        top7_union_sectors = sorted(set(top7_1w_sectors) | set(top7_1m_sectors))
-
-        s1w = stocks_1w[stocks_1w["Sector"].isin(top7_1w_sectors)][
-            ["SYMBOL", "Sector", "Stock_RS_Pct", "Ret_%", "AVG_10D_TO_CR", "CLOSE_PRICE"]
-        ].rename(columns={"Stock_RS_Pct": "1W_RS", "Ret_%": "1W_Ret_%"})
-
-        s1m = stocks_1m[stocks_1m["Sector"].isin(top7_1m_sectors)][
-            ["SYMBOL", "Sector", "Stock_RS_Pct", "Ret_%", "AVG_10D_TO_CR", "CLOSE_PRICE"]
-        ].rename(columns={"Stock_RS_Pct": "1M_RS", "Ret_%": "1M_Ret_%"})
-
-        combined_top7 = pd.merge(
-            s1w,
-            s1m,
-            on="SYMBOL",
-            how="outer",
-            suffixes=("_1W", "_1M"),
-        )
-        combined_top7["Sector"] = combined_top7["Sector_1W"].fillna(combined_top7["Sector_1M"])
-        combined_top7["Close (₹)"] = combined_top7["CLOSE_PRICE_1W"].fillna(combined_top7["CLOSE_PRICE_1M"])
-        combined_top7["10D Avg TO (Cr)"] = combined_top7["AVG_10D_TO_CR_1W"].fillna(combined_top7["AVG_10D_TO_CR_1M"])
-        combined_top7["In_Top7"] = combined_top7.apply(
-            lambda r: "1W + 1M" if pd.notna(r["1W_RS"]) and pd.notna(r["1M_RS"]) else ("1W Top 7" if pd.notna(r["1W_RS"]) else "1M Top 7"),
-            axis=1,
-        )
-
-        pool_mode = st.radio(
-            "Stock pool",
-            ["Combined Top-7 (1W ∪ 1M)", "1W Top-7 Only", "1M Top-7 Only"],
-            horizontal=True,
-            key="rs_top7_pool",
-        )
-        if pool_mode == "1W Top-7 Only":
-            view_stocks = combined_top7[combined_top7["1W_RS"].notna()].copy()
-        elif pool_mode == "1M Top-7 Only":
-            view_stocks = combined_top7[combined_top7["1M_RS"].notna()].copy()
+        if stocks_1w.empty or stocks_1m.empty:
+            st.info("No RS ≥ 80 stocks available for the Top-7 sector filter.")
         else:
-            view_stocks = combined_top7.copy()
+            top7_1w_sectors = rs_1w.head(7)["Sector"].tolist()
+            top7_1m_sectors = rs_1m.head(7)["Sector"].tolist()
 
-        sec_filter_opts = ["All Sectors"] + sorted(view_stocks["Sector"].dropna().unique().tolist())
-        sel_top7_sec = st.selectbox("Filter Top-7 Stocks by Sector", sec_filter_opts, key="rs_top7_sec")
-        if sel_top7_sec != "All Sectors":
-            view_stocks = view_stocks[view_stocks["Sector"] == sel_top7_sec]
+            s1w = stocks_1w[stocks_1w["Sector"].isin(top7_1w_sectors)][
+                ["SYMBOL", "Sector", "Stock_RS_Pct", "Ret_%", "AVG_10D_TO_CR", "P_END"]
+            ].rename(columns={
+                "Stock_RS_Pct": "1W_RS",
+                "Ret_%": "1W_Ret_%",
+                "P_END": "CLOSE_PRICE",
+            })
 
-        st.caption(
-            f"Top 7 1W sectors: `{', '.join(top7_1w_sectors)}` • "
-            f"Top 7 1M sectors: `{', '.join(top7_1m_sectors)}` • "
-            f"Unique RS ≥ 80 stocks: **{view_stocks['SYMBOL'].nunique()}**"
-        )
-        render_copy_nse_symbols_button(view_stocks["SYMBOL"].dropna().tolist(), label="📋 Copy Top-7 RS≥80 List")
+            s1m = stocks_1m[stocks_1m["Sector"].isin(top7_1m_sectors)][
+                ["SYMBOL", "Sector", "Stock_RS_Pct", "Ret_%", "AVG_10D_TO_CR", "P_END"]
+            ].rename(columns={
+                "Stock_RS_Pct": "1M_RS",
+                "Ret_%": "1M_Ret_%",
+                "P_END": "CLOSE_PRICE",
+            })
 
-        disp_rs_stocks = view_stocks.sort_values(
-            ["1W_RS", "1M_RS"], ascending=[False, False], na_position="last"
-        )[
-            ["SYMBOL", "Sector", "In_Top7", "1W_RS", "1M_RS", "1W_Ret_%", "1M_Ret_%", "10D Avg TO (Cr)", "Close (₹)"]
-        ].rename(columns={"SYMBOL": "Stock"})
+            combined_top7 = pd.merge(
+                s1w,
+                s1m,
+                on="SYMBOL",
+                how="outer",
+                suffixes=("_1W", "_1M"),
+            )
+            combined_top7["Sector"] = combined_top7["Sector_1W"].fillna(combined_top7["Sector_1M"])
+            combined_top7["Close (₹)"] = combined_top7["CLOSE_PRICE_1W"].fillna(combined_top7["CLOSE_PRICE_1M"])
+            combined_top7["10D Avg TO (Cr)"] = combined_top7["AVG_10D_TO_CR_1W"].fillna(combined_top7["AVG_10D_TO_CR_1M"])
+            combined_top7["In_Top7"] = combined_top7.apply(
+                lambda r: "1W + 1M" if pd.notna(r["1W_RS"]) and pd.notna(r["1M_RS"]) else ("1W Top 7" if pd.notna(r["1W_RS"]) else "1M Top 7"),
+                axis=1,
+            )
 
-        st.dataframe(
-            disp_rs_stocks.style.format({
-                "1W_RS": "{:.1f}",
-                "1M_RS": "{:.1f}",
-                "1W_Ret_%": "{:.2f}%",
-                "1M_Ret_%": "{:.2f}%",
-                "10D Avg TO (Cr)": "₹{:.1f}",
-                "Close (₹)": "₹{:.2f}",
-            }, na_rep="—"),
-            use_container_width=True,
-            hide_index=True,
-        )
+            pool_mode = st.radio(
+                "Stock pool",
+                ["Combined Top-7 (1W ∪ 1M)", "1W Top-7 Only", "1M Top-7 Only"],
+                horizontal=True,
+                key="rs_top7_pool",
+            )
+            if pool_mode == "1W Top-7 Only":
+                view_stocks = combined_top7[combined_top7["1W_RS"].notna()].copy()
+            elif pool_mode == "1M Top-7 Only":
+                view_stocks = combined_top7[combined_top7["1M_RS"].notna()].copy()
+            else:
+                view_stocks = combined_top7.copy()
+
+            sec_filter_opts = ["All Sectors"] + sorted(view_stocks["Sector"].dropna().unique().tolist())
+            sel_top7_sec = st.selectbox("Filter Top-7 Stocks by Sector", sec_filter_opts, key="rs_top7_sec")
+            if sel_top7_sec != "All Sectors":
+                view_stocks = view_stocks[view_stocks["Sector"] == sel_top7_sec]
+
+            st.caption(
+                f"Top 7 1W sectors: `{', '.join(top7_1w_sectors)}` • "
+                f"Top 7 1M sectors: `{', '.join(top7_1m_sectors)}` • "
+                f"Unique RS ≥ 80 stocks: **{view_stocks['SYMBOL'].nunique()}**"
+            )
+            render_copy_nse_symbols_button(view_stocks["SYMBOL"].dropna().tolist(), label="📋 Copy Top-7 RS≥80 List")
+
+            disp_rs_stocks = view_stocks.sort_values(
+                ["1W_RS", "1M_RS"], ascending=[False, False], na_position="last"
+            )[
+                ["SYMBOL", "Sector", "In_Top7", "1W_RS", "1M_RS", "1W_Ret_%", "1M_Ret_%", "10D Avg TO (Cr)", "Close (₹)"]
+            ].rename(columns={"SYMBOL": "Stock"})
+
+            st.dataframe(
+                disp_rs_stocks.style.format({
+                    "1W_RS": "{:.1f}",
+                    "1M_RS": "{:.1f}",
+                    "1W_Ret_%": "{:.2f}%",
+                    "1M_Ret_%": "{:.2f}%",
+                    "10D Avg TO (Cr)": "₹{:.1f}",
+                    "Close (₹)": "₹{:.2f}",
+                }, na_rep="—"),
+                use_container_width=True,
+                hide_index=True,
+            )
 
 with tab_52w:
     if df_52w.empty:
