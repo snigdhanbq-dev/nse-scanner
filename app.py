@@ -474,13 +474,25 @@ def render_momentum_table(trading_days_count, key_prefix, enable_copy_unique=Fal
     if sel_sec != "All Sectors":
         hits = hits[hits["Sector"] == sel_sec]
 
+    hits = hits.sort_values(["DATE", "Gain_%"], ascending=[False, False])
+
     if enable_copy_unique:
-        render_copy_nse_symbols_button(hits["SYMBOL"].tolist(), key_suffix=key_prefix)
+        copy_symbols = (
+            hits.groupby("SYMBOL", as_index=False)["DATE"]
+            .max()
+            .sort_values(["DATE", "SYMBOL"], ascending=[False, False])["SYMBOL"]
+            .tolist()
+        )
+        render_copy_nse_symbols_button(
+            copy_symbols,
+            key_suffix=key_prefix,
+            preserve_order=True,
+        )
 
     sec_counts = hits.groupby("Sector")["SYMBOL"].nunique().sort_values(ascending=False)
     st.markdown("**Top Sectors:** " + " | ".join([f"`{s} ({c})`" for s, c in sec_counts.head(6).items()]))
 
-    display_df = hits.sort_values(["DATE", "Gain_%"], ascending=[False, False])[
+    display_df = hits[
         ["Date", "SYMBOL", "Sector", "Gain_%", "Avg_Val_Cr", "CLOSE_PRICE"]
     ].rename(columns={
         "SYMBOL": "Stock",
