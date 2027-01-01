@@ -179,6 +179,20 @@ def fetch_missing_sectors(missing_symbols):
     return extra_map
 
 
+def _normalize_band_value(val) -> str:
+    if pd.isna(val):
+        return ""
+    s = str(val).strip().upper()
+    if not s or s in {"NAN", "NONE", "NA", "N/A", "-", "NO BAND", "NOBAND", "NO_BAND"}:
+        return "NO BAND"
+    digits = "".join(ch for ch in s if ch.isdigit())
+    if digits in {"10", "20"}:
+        return digits
+    if "NO" in s and "BAND" in s:
+        return "NO BAND"
+    return s
+
+
 @st.cache_data(ttl=21600, show_spinner=False)
 def fetch_nse_bhavcopy_history(calendar_days=90):
     all_dfs = []
@@ -207,7 +221,18 @@ def fetch_nse_bhavcopy_history(calendar_days=90):
                 temp_df["LOW_PRICE"] = pd.to_numeric(temp_df["LOW_PRICE"], errors="coerce")
                 temp_df["TURNOVER_CR"] = pd.to_numeric(temp_df["TURNOVER_LACS"], errors="coerce") / 100.0
 
-                all_dfs.append(temp_df[["SYMBOL", "DATE", "CLOSE_PRICE", "PREV_CLOSE", "LOW_PRICE", "TURNOVER_CR"]])
+                band_col = next(
+                    (c for c in temp_df.columns if "BAND" in c.upper() or c.upper() in {"PB", "PRICE_BAND"}),
+                    None,
+                )
+                if band_col:
+                    temp_df["PRICE_BAND"] = temp_df[band_col].apply(_normalize_band_value)
+                else:
+                    temp_df["PRICE_BAND"] = ""
+
+                all_dfs.append(
+                    temp_df[["SYMBOL", "DATE", "CLOSE_PRICE", "PREV_CLOSE", "LOW_PRICE", "TURNOVER_CR", "PRICE_BAND"]]
+                )
         except Exception:
             continue
 
@@ -433,10 +458,28 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+raw_df = raw_df.sort_values(["SYMBOL", "DATE"]).reset_index(drop=True)
 raw_df["Gain_%"] = raw_df.groupby("SYMBOL")["CLOSE_PRICE"].pct_change(periods=lookback_days) * 100.0
 raw_df["Avg_Val_Cr"] = (
     raw_df.groupby("SYMBOL")["TURNOVER_CR"]
     .transform(lambda x: x.rolling(window=lookback_days).mean())
+)
+raw_df["EMA_50"] = (
+    raw_df.groupby("SYMBOL")["CLOSE_PRICE"]
+    .transform(lambda x: x.ewm(span=50, adjust=False).mean())
+)
+
+latest_ema_map = (
+    raw_df[raw_df["DATE"] == latest_date]
+    .set_index("SYMBOL")[["CLOSE_PRICE", "EMA_50"]]
+)
+latest_ema_map["Dist_EMA50_%"] = (
+    (latest_ema_map["CLOSE_PRICE"] - latest_ema_map["EMA_50"]) / latest_ema_map["EMA_50"]
+) * 100.0
+ema_ok_symbols = set(
+    latest_ema_map[
+        (latest_ema_map["EMA_50"] > 0) & (latest_ema_map["Dist_EMA50_%"] >= -5.0)
+    ].index
 )
 
 norm_symbols = normalize_symbols(raw_df["SYMBOL"])
@@ -452,13 +495,27 @@ raw_df["Sector"] = norm_symbols.map(sector_map).fillna("Other / Mid-Smallcap")
 raw_df["Date"] = raw_df["DATE"].dt.strftime("%d-%b-%Y")
 
 
-def render_momentum_table(trading_days_count, key_prefix, enable_copy_unique=False):
-    target_dates = unique_dates[-trading_days_count:]
+def render_momentum_table(
+    trading_days_count,
+    key_prefix,
+    enable_copy_unique=False,
+    allowed_bands=None,
+    min_ema50_dist_pct=None,
+):
+    target_dates = unique_dates[-min(trading_days_count, len(unique_dates)):]
     sub_df = raw_df[raw_df["DATE"].isin(target_dates)]
     hits = sub_df[
         (sub_df["Gain_%"] >= min_gain_pct) &
         (sub_df["Avg_Val_Cr"] > min_turnover_cr)
     ].copy()
+
+    if allowed_bands is not None and "PRICE_BAND" in hits.columns:
+        non_empty_bands = hits["PRICE_BAND"].astype(str).str.strip()
+        if (non_empty_bands != "").any():
+            hits = hits[hits["PRICE_BAND"].isin(allowed_bands)].copy()
+
+    if min_ema50_dist_pct is not None:
+        hits = hits[hits["SYMBOL"].isin(ema_ok_symbols)].copy()
 
     st.caption(
         f"Showing **{len(hits)}** triggers across **{hits['SYMBOL'].nunique()}** stocks "
@@ -477,14 +534,9 @@ def render_momentum_table(trading_days_count, key_prefix, enable_copy_unique=Fal
     hits = hits.sort_values(["DATE", "Gain_%"], ascending=[False, False])
 
     if enable_copy_unique:
-        copy_symbols = (
-            hits.groupby("SYMBOL", as_index=False)["DATE"]
-            .max()
-            .sort_values(["DATE", "SYMBOL"], ascending=[False, False])["SYMBOL"]
-            .tolist()
-        )
+        unique_hits_symbols = list(dict.fromkeys(hits["SYMBOL"].tolist()))
         render_copy_nse_symbols_button(
-            copy_symbols,
+            unique_hits_symbols,
             key_suffix=key_prefix,
             preserve_order=True,
         )
@@ -511,9 +563,9 @@ def render_momentum_table(trading_days_count, key_prefix, enable_copy_unique=Fal
     )
 
 
-tab_1w, tab_1m, tab_up6, tab_rs, tab_ipo, tab_52w, tab_breadth = st.tabs([
+tab_1w, tab_2m, tab_up6, tab_rs, tab_ipo, tab_52w, tab_breadth = st.tabs([
     "⚡ 1 Week (15%+)",
-    "📅 1 Month (15%+)",
+    "📅 2 Months (15%+)",
     "🚀 Up ≥6% (5D)",
     "📈 RS Sector Rank",
     "🆕 IPO (6M)",
@@ -524,8 +576,14 @@ tab_1w, tab_1m, tab_up6, tab_rs, tab_ipo, tab_52w, tab_breadth = st.tabs([
 with tab_1w:
     render_momentum_table(5, "1w", enable_copy_unique=False)
 
-with tab_1m:
-    render_momentum_table(22, "1m", enable_copy_unique=True)
+with tab_2m:
+    render_momentum_table(
+        44,
+        "2m",
+        enable_copy_unique=True,
+        allowed_bands={"10", "20", "NO BAND"},
+        min_ema50_dist_pct=-5.0,
+    )
 
 with tab_up6:
     st.subheader(f"🚀 Up ≥ {up6_min_pct:.1f}% from Prev Close or Day Low (Past 5 Days)")
