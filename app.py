@@ -15,6 +15,34 @@ st.set_page_config(
     initial_sidebar_state="collapsed",
 )
 
+st.markdown(
+    """
+    <style>
+        .block-container {
+            padding-top: 1.2rem;
+            padding-left: 0.75rem;
+            padding-right: 0.75rem;
+            max-width: 100%;
+        }
+        div[data-baseweb="tab-list"] {
+            flex-wrap: wrap;
+            gap: 4px;
+        }
+        button[data-baseweb="tab"] {
+            padding: 6px 10px !important;
+            font-size: 12px !important;
+        }
+        div[data-testid="stDataFrame"] {
+            width: 100%;
+        }
+        div[data-testid="stDataFrame"] > div {
+            overflow-x: auto !important;
+        }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
+
 st.title("🇮🇳 AD EOD DASHBOARD")
 
 with st.expander("⚙️ Customize Filter Settings", expanded=False):
@@ -424,8 +452,6 @@ if raw_df.empty:
     st.error("Could not fetch NSE archive files right now. NSE may be updating EOD files. Tap Refresh in a few minutes.")
     st.stop()
 
-st.caption(f"Sector/Cap source: `{sector_source}` ({len(screener_map)} symbols) • IPO source: `{eq_source}`")
-
 unique_dates = sorted(raw_df["DATE"].unique())
 latest_date = unique_dates[-1]
 latest_day_df = raw_df[raw_df["DATE"] == latest_date].copy()
@@ -559,7 +585,12 @@ def render_momentum_table(
             "Close (₹)": "₹{:.2f}"
         }),
         use_container_width=True,
-        hide_index=True
+        hide_index=True,
+        column_config={
+            "Date": st.column_config.TextColumn(width="small"),
+            "Stock": st.column_config.TextColumn(width="small"),
+            "Sector": st.column_config.TextColumn(width="medium"),
+        },
     )
 
 
@@ -651,6 +682,10 @@ with tab_up6:
                         }),
                         use_container_width=True,
                         hide_index=True,
+                        column_config={
+                            "Stock": st.column_config.TextColumn(width="small"),
+                            "Sector": st.column_config.TextColumn(width="medium"),
+                        },
                     )
 
 with tab_rs:
@@ -681,6 +716,12 @@ with tab_rs:
             }),
             use_container_width=True,
             hide_index=True,
+            column_config={
+                "1W_Rank": st.column_config.NumberColumn(width="small"),
+                "1M_Rank": st.column_config.NumberColumn(width="small"),
+                "Shift": st.column_config.TextColumn(width="small"),
+                "Sector": st.column_config.TextColumn(width="medium"),
+            },
         )
 
         st.divider()
